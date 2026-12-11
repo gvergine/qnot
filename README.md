@@ -13,22 +13,24 @@ not affiliated with or endorsed by BlackBerry or QNX.
 
 ## Status
 
-Stage 1: discovery.
+Stage 1: discovery and message transport.
 
 | Works | Not yet |
 | --- | --- |
 | `qnotd` registers `/net` and lists this node and every peer it hears | Paths below `/net/<node>/`: `open` fails with `ENOSYS` |
-| Peers appear within one announcement interval and disappear after the lost timeout, or at once when they stop cleanly | Message transport between nodes (`send()` returns `ENOSYS`) |
+| Peers appear within one announcement interval and disappear after the lost timeout, or at once when they stop cleanly | `qnotd` does not send messages yet: it only logs the ones it receives |
 | Transport modules loaded at run time (`qnot-tcp.so`) | Raw Ethernet transport |
+| `qnot-tcp.so` delivers messages to a peer over TCP, in order, up to 1 MiB each, and reconnects after the peer restarts | |
 
 ## Components
 
 | File | Platform | Role |
 | --- | --- | --- |
 | `include/qnot/transport.h` | any | Interface between `qnotd` and a transport module |
-| `src/transport/tcp/qnot_tcp.c` → `qnot-tcp.so` | QNX, Linux | Discovery with UDP multicast; messages over TCP (later) |
+| `src/transport/tcp/qnot_tcp.c` → `qnot-tcp.so` | QNX, Linux | Discovery with UDP multicast; messages over TCP |
 | `src/qnotd/qnotd.c` → `qnotd` | QNX | The daemon: resource manager for `/net`, node table |
 | `tests/test_discovery.c` | Linux | Loads `qnot-tcp.so` and checks discovery on the loopback interface |
+| `tests/test_messages.c` | Linux | Checks message delivery: order, size limits, concurrent senders, reconnection |
 
 ## Build
 
@@ -87,20 +89,42 @@ Options of `qnot-tcp`:
 | `if=<name>` | first non-loopback IPv4 interface | Interface to use |
 | `group=<a.b.c.d>` | `239.255.42.1` | Multicast group for announcements |
 | `port=<n>` | 7790 | UDP port for announcements |
+| `tport=<n>` | 7791 | TCP port for messages; 0 picks a free port, which is announced |
 
 Example: `qnotd -o if=vtnet0` or, without a network, `qnotd -t none -S node2,node3`.
 
-## Discovery protocol
+## Protocol of qnot-tcp
+
+### Discovery
 
 One UDP datagram, plain text, sent to the multicast group:
 
 ```
-QNOT1 HELLO <name>\n     every announce interval
-QNOT1 BYE <name>\n       once, when qnotd stops cleanly
+QNOT1 HELLO <name> <tport>\n   every announce interval
+QNOT1 BYE <name>\n             once, when qnotd stops cleanly
 ```
 
 Names contain only letters, digits, `-`, `_` and `.`, up to 63 characters.
-Other datagrams are ignored.
+`<tport>` is the TCP port the node listens on; if it is missing, 7791 is
+assumed. Other datagrams are ignored.
+
+### Messages
+
+Each node listens on its TCP port. To send to a peer, a node opens one
+connection to it and keeps it; messages from a peer therefore arrive in the
+order they were sent. Every frame is an 8-byte header in network byte order,
+then the payload:
+
+| Field | Size | Meaning |
+| --- | --- | --- |
+| length | 4 bytes | Payload length, at most 1 MiB |
+| type | 2 bytes | 1 = HELLO (payload: the sender's name), 2 = DATA (payload: one message) |
+| zero | 2 bytes | Reserved |
+
+HELLO is the first frame on every connection. A frame that breaks these rules
+closes the connection. When a peer is lost, says goodbye or announces a new
+address or port, the connection to it is closed and the next message opens a
+new one.
 
 ## License
 

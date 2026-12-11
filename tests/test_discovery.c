@@ -25,7 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define OPTS  "if=lo,group=239.255.42.77,port=17790"
+#define OPTS  "if=lo,group=239.255.42.77,port=17790,tport=0"
 #define GROUP "239.255.42.77"
 #define PORT  17790
 
@@ -179,9 +179,6 @@ int main(int argc, char **argv)
     CHECK(wait_for(&alpha, "beta", true, 1000), "alpha does not see beta");
     CHECK(wait_for(&beta, "alpha", true, 1000), "beta does not see alpha");
     CHECK(!sees(&alpha, "alpha"), "alpha reports itself");
-
-    /* 2. send() is not implemented yet. */
-    CHECK(t->send(ca, "beta", "x", 1) == ENOSYS, "send should return ENOSYS");
 
     /* 3. A stopped node says goodbye: alpha drops beta before lost_ms. */
     t->stop(cb);

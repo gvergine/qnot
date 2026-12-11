@@ -2,26 +2,36 @@
 /*
  * qnot-tcp: transport module over IP.
  *
- *   discovery: UDP multicast announcements (this file);
- *   messages:  TCP connections per peer (not implemented yet: send()
- *              returns ENOSYS).
+ *   discovery: UDP multicast announcements;
+ *   messages:  TCP. Each node listens on one port; send() opens one
+ *              outgoing connection per peer and keeps it. A peer's
+ *              messages therefore arrive on the connection it opened to us,
+ *              in order.
  *
  * Options (comma-separated, all optional):
  *   if=<name>       interface to use (default: first non-loopback IPv4)
- *   group=<a.b.c.d> multicast group  (default 239.255.42.1)
- *   port=<n>        UDP port         (default 7790)
+ *   group=<a.b.c.d> multicast group   (default 239.255.42.1)
+ *   port=<n>        UDP port          (default 7790)
+ *   tport=<n>       TCP listen port   (default 7791; 0 = any, announced)
  *
  * Announcement datagram, plain text, one line:
- *   "QNOT1 HELLO <name>\n"   sent every announce_ms
- *   "QNOT1 BYE <name>\n"     sent once by stop()
+ *   "QNOT1 HELLO <name> <tport>\n"  sent every announce_ms
+ *   "QNOT1 BYE <name>\n"            sent once by stop()
+ *
+ * TCP frames: an 8-byte header in network byte order, then the payload.
+ *   uint32 length, uint16 type, uint16 zero
+ *   type 1 HELLO: payload is the sender's name, first frame on a connection
+ *   type 2 DATA:  payload is one message
  */
 #include <qnot/transport.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -30,20 +40,47 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_GROUP "239.255.42.1"
 #define DEFAULT_PORT  7790
+#define DEFAULT_TPORT 7791
 #define MAX_PEERS     64
-#define MSG_MAX       128
+#define MAX_CONNS     (2 * MAX_PEERS)
+#define MSG_MAX       128              /* announcement datagram */
+#define CONNECT_MS    1000
+#define RECV_TIMEOUT  2                /* seconds, to finish a started frame */
 
+#define FRAME_HELLO   1
+#define FRAME_DATA    2
+
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS    MSG_NOSIGNAL
+#else
+#define SEND_FLAGS    0
+#endif
+
+/* Slots are never freed, so a pointer to a peer stays valid. The fields
+ * above send_lock are protected by tcp_ctx.lock; out_fd by send_lock. */
 struct peer {
-    bool     used;
-    bool     up;
-    char     name[QNOT_NAME_MAX + 1];
-    char     addr[INET_ADDRSTRLEN];
-    uint64_t last_ms;
+    bool            used;
+    bool            up;
+    char            name[QNOT_NAME_MAX + 1];
+    char            addr[INET_ADDRSTRLEN];
+    struct in_addr  in;
+    uint16_t        tport;            /* network byte order */
+    uint64_t        last_ms;
+    pthread_mutex_t send_lock;
+    int             out_fd;           /* -1 when not connected */
+};
+
+/* An incoming connection; only touched by the receive thread. */
+struct conn {
+    int  fd;
+    bool named;
+    char name[QNOT_NAME_MAX + 1];
 };
 
 struct tcp_ctx {
@@ -51,9 +88,18 @@ struct tcp_ctx {
     int              sock;
     struct in_addr   ifaddr;
     struct sockaddr_in group;
-    pthread_t        thread;
+    pthread_t        thread;           /* discovery */
     atomic_bool      stopping;
-    struct peer      peers[MAX_PEERS];   /* only touched by the thread */
+    pthread_mutex_t  lock;             /* peer table */
+    struct peer      peers[MAX_PEERS];
+
+    int              listen_fd;
+    uint16_t         tport;            /* bound port, network byte order */
+    int              wake[2];          /* pipe: wakes the receive thread */
+    pthread_t        rx_thread;
+    struct conn      conns[MAX_CONNS];
+    int              nconns;
+    unsigned char   *rxbuf;            /* QNOT_MSG_MAX bytes */
 };
 
 static uint64_t now_ms(void)
@@ -125,7 +171,10 @@ static int find_ifaddr(const char *ifname, struct in_addr *out)
 static void announce(struct tcp_ctx *c, const char *verb)
 {
     char msg[MSG_MAX];
-    int n = snprintf(msg, sizeof msg, "QNOT1 %s %s\n", verb, c->host.node_name);
+    int n = strcmp(verb, "HELLO") == 0
+        ? snprintf(msg, sizeof msg, "QNOT1 HELLO %s %u\n", c->host.node_name,
+                   (unsigned)ntohs(c->tport))
+        : snprintf(msg, sizeof msg, "QNOT1 %s %s\n", verb, c->host.node_name);
     if (n <= 0 || (size_t)n >= sizeof msg)
         return;
     if (sendto(c->sock, msg, (size_t)n, 0,
@@ -133,6 +182,7 @@ static void announce(struct tcp_ctx *c, const char *verb)
         c->host.log(c->host.arg, 2, "qnot-tcp: announce: %s", strerror(errno));
 }
 
+/* Caller holds c->lock. */
 static struct peer *peer_find(struct tcp_ctx *c, const char *name, bool create)
 {
     struct peer *freeslot = NULL;
@@ -145,10 +195,22 @@ static struct peer *peer_find(struct tcp_ctx *c, const char *name, bool create)
     }
     if (!create || !freeslot)
         return NULL;
-    memset(freeslot, 0, sizeof *freeslot);
+    /* send_lock and out_fd were set up in tcp_start() for every slot. */
     freeslot->used = true;
+    freeslot->up = false;
     snprintf(freeslot->name, sizeof freeslot->name, "%s", name);
     return freeslot;
+}
+
+/* Drop the outgoing connection to a peer; the next send() reconnects. */
+static void peer_disconnect(struct peer *p)
+{
+    pthread_mutex_lock(&p->send_lock);
+    if (p->out_fd >= 0) {
+        close(p->out_fd);
+        p->out_fd = -1;
+    }
+    pthread_mutex_unlock(&p->send_lock);
 }
 
 static void handle_datagram(struct tcp_ctx *c, char *buf, size_t len,
@@ -159,29 +221,53 @@ static void handle_datagram(struct tcp_ctx *c, char *buf, size_t len,
     buf[len] = '\0';
     if (strncmp(buf, "QNOT1 ", 6) != 0)
         return;
+    char *portstr;
     verb = strtok_r(buf + 6, " \n", &save);
     name = strtok_r(NULL, " \n", &save);
+    portstr = strtok_r(NULL, " \n", &save);
     if (!verb || !name || !valid_name(name, strlen(name)))
         return;
     if (strcmp(name, c->host.node_name) == 0)
         return;                                 /* our own announcement */
 
     if (strcmp(verb, "HELLO") == 0) {
+        unsigned long tport = DEFAULT_TPORT;
+        if (portstr) {
+            char *end;
+            tport = strtoul(portstr, &end, 10);
+            if (*end || tport == 0 || tport > 65535)
+                return;
+        }
+        pthread_mutex_lock(&c->lock);
         struct peer *p = peer_find(c, name, true);
         if (!p) {
+            pthread_mutex_unlock(&c->lock);
             c->host.log(c->host.arg, 0, "qnot-tcp: peer table full, ignoring %s", name);
             return;
         }
+        bool moved = p->up && (p->in.s_addr != from->sin_addr.s_addr ||
+                               p->tport != htons((uint16_t)tport));
+        bool was_up = p->up;
         p->last_ms = now;
+        p->in = from->sin_addr;
+        p->tport = htons((uint16_t)tport);
         inet_ntop(AF_INET, &from->sin_addr, p->addr, sizeof p->addr);
-        if (!p->up) {
-            p->up = true;
+        p->up = true;
+        pthread_mutex_unlock(&c->lock);
+
+        if (moved)
+            peer_disconnect(p);         /* restarted elsewhere: reconnect */
+        if (!was_up)
             c->host.peer_up(c->host.arg, p->name, p->addr);
-        }
     } else if (strcmp(verb, "BYE") == 0) {
+        pthread_mutex_lock(&c->lock);
         struct peer *p = peer_find(c, name, false);
-        if (p && p->up) {
+        bool was_up = p && p->up;
+        if (was_up)
             p->up = false;
+        pthread_mutex_unlock(&c->lock);
+        if (was_up) {
+            peer_disconnect(p);
             c->host.peer_down(c->host.arg, p->name);
         }
     }
@@ -191,8 +277,13 @@ static void expire_peers(struct tcp_ctx *c, uint64_t now)
 {
     for (int i = 0; i < MAX_PEERS; i++) {
         struct peer *p = &c->peers[i];
-        if (p->used && p->up && now - p->last_ms > c->host.lost_ms) {
+        pthread_mutex_lock(&c->lock);
+        bool lost = p->used && p->up && now - p->last_ms > c->host.lost_ms;
+        if (lost)
             p->up = false;
+        pthread_mutex_unlock(&c->lock);
+        if (lost) {
+            peer_disconnect(p);
             c->host.peer_down(c->host.arg, p->name);
         }
     }
@@ -231,10 +322,252 @@ static void *discovery_thread(void *arg)
     return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* TCP frames                                                          */
+/* ------------------------------------------------------------------ */
+
+static int write_frame(int fd, uint16_t type, const void *buf, size_t len)
+{
+    unsigned char hdr[8];
+    uint32_t nlen = htonl((uint32_t)len);
+    uint16_t ntype = htons(type);
+    memcpy(hdr, &nlen, 4);
+    memcpy(hdr + 4, &ntype, 2);
+    memset(hdr + 6, 0, 2);
+
+    struct iovec iov[2] = { { hdr, sizeof hdr }, { (void *)buf, len } };
+    struct msghdr mh = { .msg_iov = iov, .msg_iovlen = len ? 2 : 1 };
+    size_t total = sizeof hdr + len;
+
+    while (total > 0) {
+        ssize_t n = sendmsg(fd, &mh, SEND_FLAGS);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno;
+        }
+        total -= (size_t)n;
+        /* Advance the iovecs past what was sent. */
+        while (n > 0 && mh.msg_iovlen > 0) {
+            size_t step = (size_t)n < mh.msg_iov[0].iov_len
+                        ? (size_t)n : mh.msg_iov[0].iov_len;
+            mh.msg_iov[0].iov_base = (char *)mh.msg_iov[0].iov_base + step;
+            mh.msg_iov[0].iov_len -= step;
+            n -= (ssize_t)step;
+            if (mh.msg_iov[0].iov_len == 0) {
+                mh.msg_iov++;
+                mh.msg_iovlen--;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Read exactly len bytes. 0 on success, else an errno value (EPIPE on EOF). */
+static int read_full(int fd, void *buf, size_t len)
+{
+    unsigned char *p = buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n == 0)
+            return EPIPE;
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void set_nosigpipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#else
+    (void)fd;
+#endif
+}
+
+/* Connect with a timeout. Returns the socket or -errno. */
+static int connect_peer(struct in_addr addr, uint16_t port)
+{
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = port, .sin_addr = addr };
+    int fd = socket(AF_INET, SOCK_STREAM, 0), rc = 0, one = 1;
+    if (fd < 0)
+        return -errno;
+    set_nosigpipe(fd);
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        if (errno != EINPROGRESS) {
+            rc = errno;
+        } else {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int n = poll(&pfd, 1, CONNECT_MS);
+            socklen_t sl = sizeof rc;
+            if (n == 0)
+                rc = ETIMEDOUT;
+            else if (n < 0)
+                rc = errno;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &rc, &sl) != 0)
+                rc = errno;
+        }
+    }
+    if (rc) {
+        close(fd);
+        return -rc;
+    }
+    fcntl(fd, F_SETFL, fl);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    return fd;
+}
+
+/* ------------------------------------------------------------------ */
+/* Receive thread: accepts connections and delivers DATA frames         */
+/* ------------------------------------------------------------------ */
+
+static void conn_close(struct tcp_ctx *c, int i)
+{
+    close(c->conns[i].fd);
+    c->conns[i] = c->conns[--c->nconns];
+}
+
+/* Read one frame from connection i. Returns false if it was closed. */
+static bool conn_read(struct tcp_ctx *c, int i)
+{
+    struct conn *k = &c->conns[i];
+    unsigned char hdr[8];
+    uint32_t len;
+    uint16_t type;
+
+    if (read_full(k->fd, hdr, sizeof hdr) != 0)
+        goto drop;
+    memcpy(&len, hdr, 4);
+    memcpy(&type, hdr + 4, 2);
+    len = ntohl(len);
+    type = ntohs(type);
+    if (len > QNOT_MSG_MAX)
+        goto drop;
+    if (read_full(k->fd, c->rxbuf, len) != 0)
+        goto drop;
+
+    if (type == FRAME_HELLO) {
+        if (k->named || !valid_name((char *)c->rxbuf, len))
+            goto drop;
+        memcpy(k->name, c->rxbuf, len);
+        k->name[len] = '\0';
+        k->named = true;
+        return true;
+    }
+    if (type == FRAME_DATA && k->named) {
+        c->host.message(c->host.arg, k->name, c->rxbuf, len);
+        return true;
+    }
+drop:
+    conn_close(c, i);
+    return false;
+}
+
+static void accept_one(struct tcp_ctx *c)
+{
+    int fd = accept(c->listen_fd, NULL, NULL);
+    if (fd < 0)
+        return;
+    if (c->nconns == MAX_CONNS) {
+        c->host.log(c->host.arg, 0, "qnot-tcp: too many connections");
+        close(fd);
+        return;
+    }
+    /* A started frame must arrive in full within RECV_TIMEOUT. */
+    struct timeval tv = { .tv_sec = RECV_TIMEOUT };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    set_nosigpipe(fd);
+    c->conns[c->nconns++] = (struct conn){ .fd = fd };
+}
+
+static void *rx_thread(void *arg)
+{
+    struct tcp_ctx *c = arg;
+    struct pollfd pfd[2 + MAX_CONNS];
+
+    while (!atomic_load(&c->stopping)) {
+        int n = c->nconns;
+        pfd[0] = (struct pollfd){ .fd = c->wake[0], .events = POLLIN };
+        pfd[1] = (struct pollfd){ .fd = c->listen_fd, .events = POLLIN };
+        for (int i = 0; i < n; i++)
+            pfd[2 + i] = (struct pollfd){ .fd = c->conns[i].fd, .events = POLLIN };
+
+        if (poll(pfd, (nfds_t)(2 + n), -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pfd[0].revents)
+            break;
+        /* Walk backwards: conn_close() moves the last entry into slot i. */
+        for (int i = n - 1; i >= 0; i--)
+            if (pfd[2 + i].revents)
+                conn_read(c, i);
+        if (pfd[1].revents & POLLIN)
+            accept_one(c);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Module entry points                                                 */
+/* ------------------------------------------------------------------ */
+
+static void ctx_free(struct tcp_ctx *c)
+{
+    if (c->sock >= 0)
+        close(c->sock);
+    if (c->listen_fd >= 0)
+        close(c->listen_fd);
+    if (c->wake[0] >= 0)
+        close(c->wake[0]);
+    if (c->wake[1] >= 0)
+        close(c->wake[1]);
+    for (int i = 0; i < MAX_PEERS; i++) {
+        if (c->peers[i].out_fd >= 0)
+            close(c->peers[i].out_fd);
+        pthread_mutex_destroy(&c->peers[i].send_lock);
+    }
+    pthread_mutex_destroy(&c->lock);
+    free(c->rxbuf);
+    free(c);
+}
+
+static int open_listener(struct tcp_ctx *c, unsigned long tport)
+{
+    int one = 1;
+    struct sockaddr_in sa = {
+        .sin_family = AF_INET,
+        .sin_port = htons((uint16_t)tport),
+        .sin_addr = c->ifaddr,
+    };
+    socklen_t sl = sizeof sa;
+
+    c->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (c->listen_fd < 0)
+        return errno;
+    setsockopt(c->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(c->listen_fd, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+        listen(c->listen_fd, 16) != 0 ||
+        getsockname(c->listen_fd, (struct sockaddr *)&sa, &sl) != 0)
+        return errno;
+    c->tport = sa.sin_port;
+    return 0;
+}
+
 static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp)
 {
-    char ifname[IF_NAMESIZE] = "", group[INET_ADDRSTRLEN] = DEFAULT_GROUP, port[8] = "";
-    unsigned long portnum = DEFAULT_PORT;
+    char ifname[IF_NAMESIZE] = "", group[INET_ADDRSTRLEN] = DEFAULT_GROUP, val[8] = "";
+    unsigned long portnum = DEFAULT_PORT, tport = DEFAULT_TPORT;
     struct tcp_ctx *c;
     int rc, one = 1;
     unsigned char ttl = 1, loop = 1;
@@ -245,12 +578,17 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
         return EINVAL;
 
     if (opts) {
+        char *end;
         opt_get(opts, "if", ifname, sizeof ifname);
         opt_get(opts, "group", group, sizeof group);
-        if (opt_get(opts, "port", port, sizeof port)) {
-            char *end;
-            portnum = strtoul(port, &end, 10);
+        if (opt_get(opts, "port", val, sizeof val)) {
+            portnum = strtoul(val, &end, 10);
             if (*end || portnum == 0 || portnum > 65535)
+                return EINVAL;
+        }
+        if (opt_get(opts, "tport", val, sizeof val)) {
+            tport = strtoul(val, &end, 10);
+            if (*end || tport > 65535)
                 return EINVAL;
         }
     }
@@ -259,7 +597,17 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
     if (!c)
         return ENOMEM;
     c->host = *host;
-    c->sock = -1;
+    c->sock = c->listen_fd = c->wake[0] = c->wake[1] = -1;
+    pthread_mutex_init(&c->lock, NULL);
+    for (int i = 0; i < MAX_PEERS; i++) {
+        pthread_mutex_init(&c->peers[i].send_lock, NULL);
+        c->peers[i].out_fd = -1;
+    }
+    c->rxbuf = malloc(QNOT_MSG_MAX);
+    if (!c->rxbuf) {
+        rc = ENOMEM;
+        goto fail;
+    }
 
     c->group.sin_family = AF_INET;
     c->group.sin_port = htons((uint16_t)portnum);
@@ -273,6 +621,17 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
     if (rc) {
         host->log(host->arg, 0, "qnot-tcp: no IPv4 interface%s%s",
                   ifname[0] ? " named " : "", ifname);
+        goto fail;
+    }
+
+    /* TCP listener first: its port goes into the announcements. */
+    rc = open_listener(c, tport);
+    if (rc) {
+        host->log(host->arg, 0, "qnot-tcp: listen on port %lu: %s", tport, strerror(rc));
+        goto fail;
+    }
+    if (pipe(c->wake) != 0) {
+        rc = errno;
         goto fail;
     }
 
@@ -310,27 +669,71 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
 
     char ifa[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &c->ifaddr, ifa, sizeof ifa);
-    host->log(host->arg, 1, "qnot-tcp: %s on %s, group %s:%lu", host->node_name,
-              ifa, group, portnum);
+    host->log(host->arg, 1, "qnot-tcp: %s on %s, group %s:%lu, tcp port %u",
+              host->node_name, ifa, group, portnum, (unsigned)ntohs(c->tport));
 
-    rc = pthread_create(&c->thread, NULL, discovery_thread, c);
+    rc = pthread_create(&c->rx_thread, NULL, rx_thread, c);
     if (rc)
         goto fail;
-
+    rc = pthread_create(&c->thread, NULL, discovery_thread, c);
+    if (rc) {
+        atomic_store(&c->stopping, true);
+        (void)!write(c->wake[1], "x", 1);
+        pthread_join(c->rx_thread, NULL);
+        goto fail;
+    }
     *ctxp = c;
     return 0;
 
 fail:
-    if (c->sock >= 0)
-        close(c->sock);
-    free(c);
+    ctx_free(c);
     return rc;
 }
 
 static int tcp_send(void *ctx, const char *peer, const void *buf, size_t len)
 {
-    (void)ctx; (void)peer; (void)buf; (void)len;
-    return ENOSYS;
+    struct tcp_ctx *c = ctx;
+    struct in_addr addr;
+    uint16_t port;
+    int rc;
+
+    if (len > QNOT_MSG_MAX)
+        return EMSGSIZE;
+
+    pthread_mutex_lock(&c->lock);
+    struct peer *p = peer ? peer_find(c, peer, false) : NULL;
+    bool up = p && p->up;
+    if (up) {
+        addr = p->in;
+        port = p->tport;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (!up)
+        return ENOTCONN;
+
+    pthread_mutex_lock(&p->send_lock);
+    if (p->out_fd < 0) {
+        int fd = connect_peer(addr, port);
+        if (fd < 0) {
+            pthread_mutex_unlock(&p->send_lock);
+            return -fd;
+        }
+        const char *me = c->host.node_name;
+        rc = write_frame(fd, FRAME_HELLO, me, strlen(me));
+        if (rc) {
+            close(fd);
+            pthread_mutex_unlock(&p->send_lock);
+            return rc;
+        }
+        p->out_fd = fd;
+    }
+    rc = write_frame(p->out_fd, FRAME_DATA, buf, len);
+    if (rc) {
+        close(p->out_fd);
+        p->out_fd = -1;
+    }
+    pthread_mutex_unlock(&p->send_lock);
+    return rc;
 }
 
 static void tcp_stop(void *ctx)
@@ -339,10 +742,13 @@ static void tcp_stop(void *ctx)
     if (!c)
         return;
     atomic_store(&c->stopping, true);
+    (void)!write(c->wake[1], "x", 1);
     pthread_join(c->thread, NULL);
+    pthread_join(c->rx_thread, NULL);
     announce(c, "BYE");
-    close(c->sock);
-    free(c);
+    for (int i = 0; i < c->nconns; i++)
+        close(c->conns[i].fd);
+    ctx_free(c);
 }
 
 __attribute__((visibility("default")))

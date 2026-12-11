@@ -29,6 +29,7 @@ extern "C" {
 #define QNOT_TRANSPORT_ABI     1u
 #define QNOT_TRANSPORT_SYMBOL  "qnot_transport_entry"
 #define QNOT_NAME_MAX          63   /* node name length, without the NUL */
+#define QNOT_MSG_MAX           (1u << 20) /* largest message send() accepts */
 
 /* Provided by qnotd to the module. The callbacks may be called from any
  * thread of the module, including several at the same time. */
@@ -63,8 +64,11 @@ struct qnot_transport {
      * On success return 0 and set *ctx; on failure return an errno value. */
     int  (*start)(const struct qnot_host *host, const char *opts, void **ctx);
 
-    /* Send one message to a peer. Return 0 or an errno value; ENOTCONN if
-     * the peer is not known. Version 1 of the tcp module returns ENOSYS. */
+    /* Send one message to a peer, at most QNOT_MSG_MAX bytes. Messages to
+     * one peer arrive in the order they were sent. May be called from
+     * several threads. Return 0 or an errno value: ENOTCONN if the peer is
+     * not known or not up, EMSGSIZE if the message is too large, or the
+     * error of the connection (the next call reconnects). */
     int  (*send)(void *ctx, const char *peer, const void *buf, size_t len);
 
     /* Announce departure, stop all threads, free everything. */
