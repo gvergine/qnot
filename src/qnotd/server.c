@@ -5,7 +5,7 @@
  * Requests from peers are executed by worker threads. A request occupies its
  * thread until the local server answers it, which can take long (a read from
  * a serial port, say), so a thread is started whenever none is idle, up to
- * MAX_WORKERS. Beyond that requests wait.
+ * MAX_WORKERS. Beyond that requests wait, up to a limit per peer.
  *
  *   CONNECT  replays the client's path operation (open, unlink, mkdir,
  *            readlink, rename, link, symlink) after checking the client's
@@ -15,6 +15,9 @@
  *   CLOSE  closes the file descriptor.
  *   CANCEL interrupts a request: its thread gets a signal, which makes
  *          MsgSend() or open() return EINTR.
+ *
+ * Requests arrive on threads of the transport, which must not send. What is
+ * answered without a worker goes through the answer thread.
  *
  * An _IO_NOTIFY message asks the local server for an event. It gets a pulse to
  * a thread of qnotd, which tells the peer with EVENT.
@@ -37,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/queue.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,6 +52,14 @@
 #define MAX_IDLE     4              /* idle threads beyond this exit */
 #define MAX_HANDLES  1024           /* a power of two */
 #define CANCEL_SIG   SIGUSR1
+#define CANCEL_MS    100            /* until the signal is repeated */
+#define STOP_MS      1000           /* for running requests to end at exit */
+
+/* What one peer can have waiting. Beyond it a request fails with EAGAIN. */
+#define MAX_PEERS    64
+#define PEER_JOBS    256
+#define PEER_BYTES   (16u << 20)
+#define PEER_ANSWERS 4096           /* beyond it the session ends */
 
 /*
  * An open file of a peer. The number the peer uses (id) combines the slot
@@ -57,6 +69,7 @@
 struct handle {
     bool     used;
     bool     closing;               /* close when refs drops to 0 */
+    bool     close_asked;           /* a CLOSE is waiting or running */
     unsigned refs;                  /* requests using fd now */
     uint32_t id;
     int      fd;
@@ -79,14 +92,32 @@ struct handle {
 };
 
 struct job {
-    struct job     *next;
+    TAILQ_ENTRY(job) link;          /* g_queue or g_running */
     char            peer[QNOT_NAME_MAX + 1];
     struct qnot_hdr h;
     size_t          len;            /* of the whole message */
     unsigned char  *buf;
     bool            running;
     bool            cancelled;
+    bool            replying;       /* too late to interrupt it */
     pthread_t       thread;         /* valid while running */
+};
+
+TAILQ_HEAD(joblist, job);
+
+/* An answer without data, from the answer thread. */
+struct answer {
+    TAILQ_ENTRY(answer) link;
+    char            peer[QNOT_NAME_MAX + 1];
+    struct qnot_hdr h;
+};
+
+/* What a peer has waiting. Not used if all counters are 0. */
+struct load {
+    char     peer[QNOT_NAME_MAX + 1];
+    unsigned jobs;                  /* in g_queue, without CLOSE */
+    size_t   bytes;                 /* of these */
+    unsigned answers;
 };
 
 static void (*g_log)(int level, const char *fmt, ...);
@@ -94,6 +125,8 @@ static void (*g_log)(int level, const char *fmt, ...);
 static const struct qnot_transport *g_t;
 static void                        *g_tctx;
 static pthread_mutex_t              g_tlock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned                     g_senders;      /* threads in g_t->send() */
+static pthread_cond_t               g_tcond = PTHREAD_COND_INITIALIZER;
 
 static struct handle   g_handles[MAX_HANDLES];
 static pthread_mutex_t g_hlock = PTHREAD_MUTEX_INITIALIZER;
@@ -112,57 +145,70 @@ static uint32_t        g_arm[MAX_HANDLES];
 static struct sigevent g_event;         /* registered; a pulse to notifier() */
 static int             g_notify_chid;
 
-/* Queued and running requests, oldest first. A request stays on the list
+/* Waiting requests, oldest first, and running ones. A request is on a list
  * until its reply is sent. */
-static struct job     *g_jobs;
-static unsigned        g_waiting;       /* jobs not running yet */
+static struct joblist  g_queue = TAILQ_HEAD_INITIALIZER(g_queue);
+static struct joblist  g_running = TAILQ_HEAD_INITIALIZER(g_running);
+static TAILQ_HEAD(, answer) g_answers = TAILQ_HEAD_INITIALIZER(g_answers);
+static struct load     g_load[MAX_PEERS];
+static unsigned        g_waiting;       /* length of g_queue */
 static unsigned        g_workers, g_idle;
+static bool            g_stopping;
 static pthread_mutex_t g_jlock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_jcond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_jcond = PTHREAD_COND_INITIALIZER;  /* a request waits */
+static pthread_cond_t  g_acond = PTHREAD_COND_INITIALIZER;  /* an answer waits */
+static pthread_cond_t  g_ccond;         /* a request is to be interrupted */
+static pthread_cond_t  g_dcond;         /* a request is done */
 
 /* ------------------------------------------------------------------ */
 /* Replies                                                             */
 /* ------------------------------------------------------------------ */
 
+/* The parts go to the transport as they are: a reply needs no memory, which
+ * could be missing just when an error is to be reported. */
 static void send_msg(const char *peer, const struct qnot_hdr *h,
                      const void *data, size_t len)
 {
-    const struct qnot_transport *t;
-    void *ctx;
+    struct iovec iov[2] = {
+        { .iov_base = (void *)h, .iov_len = sizeof *h },
+        { .iov_base = (void *)data, .iov_len = len },
+    };
 
     pthread_mutex_lock(&g_tlock);
-    t = g_t;
-    ctx = g_tctx;
+    const struct qnot_transport *t = g_t;
+    void *ctx = g_tctx;
+    if (t)
+        g_senders++;
     pthread_mutex_unlock(&g_tlock);
     if (!t)
         return;
 
-    size_t total = sizeof(struct qnot_hdr) + len;
-    unsigned char *msg = malloc(total);
-    if (!msg)
-        return;
-    memcpy(msg, h, sizeof *h);
-    if (len)
-        memcpy(msg + sizeof *h, data, len);
-
     /* If this fails the peer was lost, and its client has been told so. */
-    int rc = t->send(ctx, peer, msg, total);
+    int rc = t->send(ctx, peer, iov, len ? 2 : 1);
     if (rc)
         g_log(1, "send to %s: %s", peer, strerror(rc));
-    free(msg);
+
+    pthread_mutex_lock(&g_tlock);
+    if (--g_senders == 0)
+        pthread_cond_broadcast(&g_tcond);
+    pthread_mutex_unlock(&g_tlock);
 }
 
-static void send_reply(const char *peer, const struct qnot_hdr *req,
-                       uint32_t handle, int32_t status,
+/* From here on the job is not interrupted any more: a signal could break the
+ * connection that the reply is sent on. */
+static void send_reply(struct job *j, uint32_t handle, int32_t status,
                        const void *data, size_t len)
 {
     struct qnot_hdr h = {
-        .type = (uint16_t)(req->type | QNOT_REPLY),
-        .req_id = req->req_id,
+        .type = (uint16_t)(j->h.type | QNOT_REPLY),
+        .req_id = j->h.req_id,
         .handle = handle,
         .status = status,
     };
-    send_msg(peer, &h, data, len);
+    pthread_mutex_lock(&g_jlock);
+    j->replying = true;
+    pthread_mutex_unlock(&g_jlock);
+    send_msg(j->peer, &h, data, len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -599,7 +645,6 @@ static int c_mknod(const struct qnot_connect *c, const char *path)
 static void do_connect(struct job *j, const unsigned char *body, size_t len)
 {
     const char *peer = j->peer;
-    const struct qnot_hdr *h = &j->h;
     struct qnot_connect c;
     char path[PATH_MAX], path2[PATH_MAX], ltext[PATH_MAX];
     const void *data = NULL;
@@ -617,7 +662,7 @@ static void do_connect(struct job *j, const unsigned char *body, size_t len)
         nul = memchr(rel2, '\0', (size_t)(end - rel2));
     }
     if (!nul) {
-        send_reply(peer, h, 0, -EINVAL, NULL, 0);
+        send_reply(j, 0, -EINVAL, NULL, 0);
         return;
     }
     const unsigned char *msg = (const unsigned char *)nul + 1;
@@ -686,7 +731,7 @@ static void do_connect(struct job *j, const unsigned char *body, size_t len)
     }
     g_log(2, "%s: %s /%s -> %s", peer, op_name(c.op), rel,
           rc ? strerror(rc) : "ok");
-    send_reply(peer, h, handle, rc ? -rc : status, data, rc ? 0 : dlen);
+    send_reply(j, handle, rc ? -rc : status, data, rc ? 0 : dlen);
     free(reply);
 }
 
@@ -796,11 +841,11 @@ static void do_notify(struct job *j, struct handle *h,
         out.o.zero = 0;
         out.o.flags = notify_flags(notify_wanted(&m), m.flags);
         rlen = sizeof out < rmax ? sizeof out : rmax;
-        send_reply(j->peer, &j->h, 0, 0, &out, rlen);
+        send_reply(j, 0, 0, &out, rlen);
         return;
     }
     if ((msg = malloc(len)) == NULL) {
-        send_reply(j->peer, &j->h, 0, -ENOMEM, NULL, 0);
+        send_reply(j, 0, -ENOMEM, NULL, 0);
         return;
     }
     memcpy(msg, body, len);
@@ -824,7 +869,7 @@ static void do_notify(struct job *j, struct handle *h,
     g_log(3, "%s: notify %u action %d flags %#x arm %u -> %d", j->peer,
           (unsigned)j->h.handle, (int)m.action, (unsigned)m.flags,
           (unsigned)arm, (int)status);
-    send_reply(j->peer, &j->h, arm, status, reply, status < 0 ? 0 : rlen);
+    send_reply(j, arm, status, reply, status < 0 ? 0 : rlen);
     pthread_mutex_unlock(&h->nlock);
     free(reply);
     free(msg);
@@ -917,7 +962,7 @@ static void do_io(struct job *j, const unsigned char *body, size_t len)
     }
     g_log(3, "%s: message %#x on %u -> %d", j->peer, (unsigned)type,
           (unsigned)j->h.handle, (int)status);
-    send_reply(j->peer, &j->h, j->h.handle, status, reply, status < 0 ? 0 : rlen);
+    send_reply(j, j->h.handle, status, reply, status < 0 ? 0 : rlen);
     free(reply);
 }
 
@@ -952,16 +997,33 @@ static void job_free(struct job *j)
     free(j);
 }
 
-/* Caller holds g_jlock. */
-static void job_unlink(struct job *j)
+/* The counters of a peer, or NULL if the table is full. Caller holds g_jlock. */
+static struct load *load_of(const char *peer)
 {
-    for (struct job **jp = &g_jobs; *jp; jp = &(*jp)->next) {
-        if (*jp == j) {
-            *jp = j->next;
-            if (!j->running)
-                g_waiting--;
-            return;
-        }
+    struct load *unused = NULL;
+    for (int i = 0; i < MAX_PEERS; i++) {
+        struct load *l = &g_load[i];
+        if (l->jobs == 0 && l->answers == 0)
+            unused = unused ? unused : l;
+        else if (strcmp(l->peer, peer) == 0)
+            return l;
+    }
+    if (unused) {
+        *unused = (struct load){ 0 };
+        snprintf(unused->peer, sizeof unused->peer, "%s", peer);
+    }
+    return unused;
+}
+
+/* Take a waiting job off the queue. Caller holds g_jlock. */
+static void job_dequeue(struct job *j)
+{
+    TAILQ_REMOVE(&g_queue, j, link);
+    g_waiting--;
+    if (j->h.type != QNOT_CLOSE) {
+        struct load *l = load_of(j->peer);
+        l->jobs--;
+        l->bytes -= j->len;
     }
 }
 
@@ -970,9 +1032,7 @@ static void *worker(void *arg)
     (void)arg;
     pthread_mutex_lock(&g_jlock);
     for (;;) {
-        struct job *j = g_jobs;
-        while (j && j->running)
-            j = j->next;
+        struct job *j = TAILQ_FIRST(&g_queue);
         if (!j) {
             if (g_idle >= MAX_IDLE)
                 break;
@@ -981,119 +1041,263 @@ static void *worker(void *arg)
             g_idle--;
             continue;
         }
+        job_dequeue(j);
         j->running = true;
         j->thread = pthread_self();
-        g_waiting--;
+        TAILQ_INSERT_TAIL(&g_running, j, link);
         pthread_mutex_unlock(&g_jlock);
 
         execute(j);
 
         /* After this no CANCEL finds the job or this thread any more. */
         pthread_mutex_lock(&g_jlock);
-        job_unlink(j);
+        TAILQ_REMOVE(&g_running, j, link);
         job_free(j);
+        if (g_stopping)
+            pthread_cond_signal(&g_dcond);
     }
     g_workers--;
     pthread_mutex_unlock(&g_jlock);
     return NULL;
 }
 
-/* Caller holds g_jlock. */
-static int worker_new(void)
+static int thread_new(void *(*run)(void *))
 {
     pthread_t th;
-    int rc = pthread_create(&th, NULL, worker, NULL);
-    if (rc == 0) {
+    int rc = pthread_create(&th, NULL, run, NULL);
+    if (rc == 0)
         pthread_detach(th);
-        g_workers++;
-    }
     return rc;
 }
 
-/*
- * Interrupt a running job. If the signal arrives just before the thread
- * blocks, after its last check of cancelled, it has no effect: the job then
- * ends when the local server answers.
- * Caller holds g_jlock.
- */
+/* Caller holds g_jlock. */
+static int worker_new(void)
+{
+    int rc = thread_new(worker);
+    if (rc == 0)
+        g_workers++;
+    return rc;
+}
+
+/* Interrupt a running job. Caller holds g_jlock. */
 static void job_interrupt(struct job *j)
 {
     j->cancelled = true;
-    pthread_kill(j->thread, CANCEL_SIG);
+    pthread_cond_signal(&g_ccond);
 }
 
-static void cancel(const char *peer, const struct qnot_hdr *h)
+static void wait_ms(pthread_cond_t *cond, unsigned ms)
 {
-    struct job *j;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += (long)(ms % 1000) * 1000000;
+    ts.tv_sec += (time_t)(ms / 1000) + ts.tv_nsec / 1000000000;
+    ts.tv_nsec %= 1000000000;
+    (void)pthread_cond_timedwait(cond, &g_jlock, &ts);
+}
+
+/*
+ * Signals the threads of cancelled jobs. A signal that arrives just before
+ * the thread blocks, after its last check of cancelled, has no effect. So it is
+ * repeated until the job has its result.
+ */
+static void *interrupter(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_jlock);
+    for (;;) {
+        struct job *j;
+        bool again = false;
+        TAILQ_FOREACH(j, &g_running, link) {
+            if (j->cancelled && !j->replying) {
+                pthread_kill(j->thread, CANCEL_SIG);
+                again = true;
+            }
+        }
+        if (again)
+            wait_ms(&g_ccond, CANCEL_MS);
+        else
+            pthread_cond_wait(&g_ccond, &g_jlock);
+    }
+    return NULL;
+}
+
+/* Sends the answers. All workers can be busy when a request is refused, and
+ * the thread it arrived on must not send. */
+static void *answerer(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_jlock);
+    for (;;) {
+        struct answer *a = TAILQ_FIRST(&g_answers);
+        if (!a) {
+            pthread_cond_wait(&g_acond, &g_jlock);
+            continue;
+        }
+        TAILQ_REMOVE(&g_answers, a, link);
+        load_of(a->peer)->answers--;
+        pthread_mutex_unlock(&g_jlock);
+        send_msg(a->peer, &a->h, NULL, 0);
+        free(a);
+        pthread_mutex_lock(&g_jlock);
+    }
+    return NULL;
+}
+
+/* Answer a request with an error. Returns false if that is not possible; the
+ * client would wait forever, so the session must end. Caller holds g_jlock. */
+static bool answer(const char *peer, const struct qnot_hdr *req, int err)
+{
+    struct load *l = load_of(peer);
+    struct answer *a;
+
+    if (!l || l->answers >= PEER_ANSWERS || (a = malloc(sizeof *a)) == NULL)
+        return false;
+    a->h = (struct qnot_hdr){
+        .type = (uint16_t)(req->type | QNOT_REPLY),
+        .req_id = req->req_id,
+        .status = -err,
+    };
+    snprintf(a->peer, sizeof a->peer, "%s", peer);
+    l->answers++;
+    TAILQ_INSERT_TAIL(&g_answers, a, link);
+    pthread_cond_signal(&g_acond);
+    return true;
+}
+
+static bool cancel(const char *peer, const struct qnot_hdr *h)
+{
     struct qnot_hdr req = { .type = QNOT_IO, .req_id = h->req_id };
-    bool answer = true;
+    struct job *j;
+    bool ok = true;
 
     pthread_mutex_lock(&g_jlock);
-    for (j = g_jobs; j; j = j->next)
+    TAILQ_FOREACH(j, &g_running, link)
         if (j->h.req_id == h->req_id && j->h.type != QNOT_CLOSE &&
             strcmp(j->peer, peer) == 0)
             break;
-    if (j && j->running) {
-        job_interrupt(j);
-        answer = false;                 /* the worker does */
-    } else if (j) {
-        job_unlink(j);
-        req = j->h;
-        job_free(j);
+    if (j) {
+        job_interrupt(j);               /* its worker answers */
+    } else {
+        TAILQ_FOREACH(j, &g_queue, link)
+            if (j->h.req_id == h->req_id && j->h.type != QNOT_CLOSE &&
+                strcmp(j->peer, peer) == 0)
+                break;
+        if (j) {
+            req = j->h;
+            job_dequeue(j);
+            job_free(j);
+        }
+        ok = answer(peer, &req, EINTR);
     }
     pthread_mutex_unlock(&g_jlock);
-    if (answer)
-        send_reply(peer, &req, 0, -EINTR, NULL, 0);
+    return ok;
 }
 
-void server_request(const char *peer, const void *buf, size_t len)
+/* A CLOSE is never refused. One per open file is enough, which bounds them. */
+static bool close_wanted(const char *peer, uint32_t id)
+{
+    struct handle *h = &g_handles[id % MAX_HANDLES];
+    pthread_mutex_lock(&g_hlock);
+    bool ok = h->used && !h->closing && !h->close_asked && h->id == id &&
+              strcmp(h->peer, peer) == 0;
+    if (ok)
+        h->close_asked = true;
+    pthread_mutex_unlock(&g_hlock);
+    return ok;
+}
+
+/* The error for a request that is refused. EAGAIN would tell the client of an
+ * _IO_NOTIFY that its event is armed. */
+static int refusal(const struct qnot_hdr *h, const void *buf, size_t len)
+{
+    uint16_t type = 0;
+    if (h->type == QNOT_IO && len >= sizeof *h + sizeof type)
+        memcpy(&type, (const char *)buf + sizeof *h, sizeof type);
+    return type == _IO_NOTIFY || type == _IO_NOTIFY64 ? ENOMEM : EAGAIN;
+}
+
+bool server_request(const char *peer, const void *buf, size_t len)
 {
     struct qnot_hdr h;
+    bool ok = true;
 
     if (len < sizeof h)
-        return;
+        return false;
     memcpy(&h, buf, sizeof h);
-    if (h.type == QNOT_CANCEL) {
-        cancel(peer, &h);
-        return;
-    }
+    if (h.type == QNOT_CANCEL)
+        return cancel(peer, &h);
+    if (h.type == QNOT_CLOSE && !close_wanted(peer, h.handle))
+        return true;
+
     struct job *j = calloc(1, sizeof *j);
-    if (!j || (j->buf = malloc(len)) == NULL) {
+    if (j && (j->buf = malloc(len)) == NULL) {
         free(j);
-        if (h.type != QNOT_CLOSE)
-            send_reply(peer, &h, h.handle, -ENOMEM, NULL, 0);
-        return;
+        j = NULL;
     }
-    memcpy(j->buf, buf, len);
-    j->len = len;
-    j->h = h;
-    snprintf(j->peer, sizeof j->peer, "%s", peer);
+    if (j) {
+        memcpy(j->buf, buf, len);
+        j->len = len;
+        j->h = h;
+        snprintf(j->peer, sizeof j->peer, "%s", peer);
+    }
 
     pthread_mutex_lock(&g_jlock);
-    struct job **jp = &g_jobs;
-    while (*jp)
-        jp = &(*jp)->next;
-    *jp = j;
-    g_waiting++;
-    if (g_waiting > g_idle && g_workers < MAX_WORKERS)
-        (void)worker_new();             /* failed: an existing one takes it */
-    pthread_cond_signal(&g_jcond);
+    struct load *l = h.type == QNOT_CLOSE ? NULL : load_of(peer);
+    int err = !j ? ENOMEM : 0;
+    if (!err && h.type != QNOT_CLOSE &&
+        (!l || l->jobs >= PEER_JOBS || l->bytes + len > PEER_BYTES))
+        err = refusal(&h, buf, len);
+    if (g_stopping || err) {
+        /* Without memory for a CLOSE the file would stay open. */
+        if (!g_stopping)
+            ok = h.type != QNOT_CLOSE && answer(peer, &h, err);
+        if (j)
+            job_free(j);
+    } else {
+        if (l) {
+            l->jobs++;
+            l->bytes += len;
+        }
+        TAILQ_INSERT_TAIL(&g_queue, j, link);
+        g_waiting++;
+        if (g_waiting > g_idle && g_workers < MAX_WORKERS)
+            (void)worker_new();         /* failed: an existing one takes it */
+        pthread_cond_signal(&g_jcond);
+    }
     pthread_mutex_unlock(&g_jlock);
+    return ok;
+}
+
+/* Drop the waiting requests and interrupt the running ones, of one peer or
+ * (NULL) of all. Caller holds g_jlock. */
+static void jobs_end(const char *peer)
+{
+    struct job *j, *next;
+
+    for (j = TAILQ_FIRST(&g_queue); j; j = next) {
+        next = TAILQ_NEXT(j, link);
+        if (!peer || strcmp(j->peer, peer) == 0) {
+            job_dequeue(j);
+            job_free(j);
+        }
+    }
+    TAILQ_FOREACH(j, &g_running, link)
+        if (!peer || strcmp(j->peer, peer) == 0)
+            job_interrupt(j);
 }
 
 void server_peer_down(const char *peer)
 {
     /* First the requests, so that none of them opens something new. */
     pthread_mutex_lock(&g_jlock);
-    for (struct job *j = g_jobs, *next; j; j = next) {
-        next = j->next;
-        if (strcmp(j->peer, peer) != 0)
-            continue;
-        if (j->running) {
-            job_interrupt(j);
-        } else {
-            job_unlink(j);
-            job_free(j);
+    jobs_end(peer);
+    for (struct answer *a = TAILQ_FIRST(&g_answers), *next; a; a = next) {
+        next = TAILQ_NEXT(a, link);
+        if (strcmp(a->peer, peer) == 0) {
+            TAILQ_REMOVE(&g_answers, a, link);
+            load_of(peer)->answers--;
+            free(a);
         }
     }
     pthread_mutex_unlock(&g_jlock);
@@ -1110,11 +1314,35 @@ void server_peer_down(const char *peer)
     pthread_mutex_unlock(&g_hlock);
 }
 
+void server_stop(void)
+{
+    struct timespec from, t;
+
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    pthread_mutex_lock(&g_jlock);
+    g_stopping = true;
+    jobs_end(NULL);
+    /* A local server may never answer; what is left then sends nothing,
+     * because there is no transport any more. */
+    while (!TAILQ_EMPTY(&g_running)) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        long ms = (t.tv_sec - from.tv_sec) * 1000 +
+                  (t.tv_nsec - from.tv_nsec) / 1000000;
+        if (ms >= STOP_MS)
+            break;
+        wait_ms(&g_dcond, (unsigned)(STOP_MS - ms));
+    }
+    pthread_mutex_unlock(&g_jlock);
+    server_set_transport(NULL, NULL);
+}
+
 void server_set_transport(const struct qnot_transport *t, void *ctx)
 {
     pthread_mutex_lock(&g_tlock);
     g_t = t;
     g_tctx = ctx;
+    while (!t && g_senders > 0)
+        pthread_cond_wait(&g_tcond, &g_tlock);
     pthread_mutex_unlock(&g_tlock);
 }
 
@@ -1130,7 +1358,14 @@ int server_start(void (*log)(int level, const char *fmt, ...))
     sa.sa_handler = on_cancel;
     if (sigaction(CANCEL_SIG, &sa, NULL) != 0)
         return errno;
-    if ((rc = notifier_start()) != 0)
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_ccond, &attr);
+    pthread_cond_init(&g_dcond, &attr);
+    pthread_condattr_destroy(&attr);
+    if ((rc = notifier_start()) != 0 || (rc = thread_new(interrupter)) != 0 ||
+        (rc = thread_new(answerer)) != 0)
         return rc;
     pthread_mutex_lock(&g_jlock);
     for (int i = 0; i < MAX_IDLE && rc == 0; i++)

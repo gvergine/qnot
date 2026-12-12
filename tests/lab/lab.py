@@ -269,6 +269,134 @@ def test_lost():
           "killed, and the read fails with EHOSTDOWN")
 
 
+def test_instance():
+    """Late announcements of a qnotd that has been replaced."""
+    nodes = boot([1, 2])
+
+    def udp(verb, instance):
+        nodes[2].sh(f'qnot-check udp "QNOT1 {verb} ghost {instance}"')
+
+    def events(since):
+        return [line.split()[2] for when, line in nodes[1].log
+                if when >= since and re.search(r"peer (up|down): ghost", line)]
+
+    begin = time.time()
+    udp("HELLO", 1)
+    udp("HELLO", 2)                 # restarted
+    time.sleep(0.5)
+    check(events(begin) == ["up:", "down:", "up:"], "a new instance replaces the "
+          f"old one: {' '.join(events(begin))}")
+    late = time.time()
+    udp("BYE", 1)
+    udp("HELLO", 1)
+    udp("HELLO", 2)
+    time.sleep(0.5)
+    check(events(late) == [], "late BYE and HELLO of the old instance are ignored"
+          + " ".join([""] + events(late)))
+    udp("BYE", 2)
+    udp("HELLO", 2)
+    time.sleep(0.5)
+    check(events(late) == ["down:"], "BYE of the current instance ends it: "
+          + " ".join(events(late)))
+
+
+def test_slow():
+    """A peer that sends a frame very slowly does not delay the others."""
+    nodes = boot([1, 2, 3])
+    nodes[2].sh("qnot-check echo /lab/t 1 & :")
+    time.sleep(1)
+
+    def rounds():
+        start = time.time()
+        out, _ = nodes[1].sh("qnot-check pingpong /net/node2/lab/t 1 2000", 60)
+        match = re.search(r"pass: (2000 of 2000 .*longest ([\d.]+) ms)", out)
+        return (time.time() - start, float(match.group(2)) / 1000,
+                match.group(1)) if match else (99, 99, out)
+
+    usual = rounds()
+    start = len(nodes[3].text)
+    nodes[3].send("qnot-check trickle 10.0.0.2 20\r")
+    nodes[3].wait("^trickling", 10, start)
+    slow = rounds()
+    check(slow[0] < 2 * usual[0] + 1 and slow[1] < 0.5,
+          f"round trips meanwhile take {slow[0]:.1f} s, usually {usual[0]:.1f} s: "
+          + slow[2])
+    match = nodes[3].wait(r"^(pass|FAIL): (a frame .*)$", 30, start)
+    check(match and match.group(1) == "pass",
+          match.group(2) if match else "trickle does not end")
+
+
+def test_interrupt():
+    """Interrupts of a read that blocks on another node."""
+    nodes = boot([1, 2])
+    nodes[2].sh("qnot-testrm -s & :")
+    time.sleep(1)
+    run_check(nodes[2], "interrupt /dev/qnot-stall 1000", "local:")
+    run_check(nodes[1], "interrupt /net/node2/dev/qnot-stall 10000", "remote:", 600)
+    nodes[1].sh(f"kill {nodes[1].qnotd()[0]}")
+    time.sleep(1)
+    run_check(nodes[1], "race 10.0.0.2 /dev/qnot-stall 50000", "race:", 600)
+
+
+def test_flood():
+    """More requests than a node accepts, to a server that does not answer."""
+    nodes = boot([1, 2])
+    nodes[2].sh("qnot-testrm -s & :")
+    time.sleep(1)
+    nodes[1].sh("ls /net/node2/dev/qnot-stall")     # connects the nodes
+    before = nodes[2].qnotd()
+    start = len(nodes[1].text)
+    nodes[1].send("qnot-check flood /net/node2/dev/qnot-stall 400 10\r")
+    time.sleep(5)
+    during = nodes[2].qnotd()
+    check(during[1] <= 64 + 12, f"qnotd has {during[1]} threads meanwhile")
+    match = nodes[1].wait(r"^(pass|FAIL): (.* clients at once: (\d+) refused.*)$",
+                          60, start)
+    # 64 run and 256 wait.
+    check(match and match.group(1) == "pass" and int(match.group(3)) == 80,
+          match.group(2) if match else "flood does not end")
+    time.sleep(2)
+    after = nodes[2].qnotd()
+    check(after[0] == before[0] and after[2] == before[2],
+          f"descriptors of qnotd: {before[2]} before, {after[2]} after")
+    check(nodes[1].sh("ls /net/node2/dev/qnot-stall")[1] == 0,
+          "node2 still serves node1")
+
+
+def test_stop():
+    """qnotd is stopped 50 times while programs use it."""
+    nodes = boot([1, 2])
+    count = 50
+    seconds = count * 2 + 20
+    for i in (1, 2, 3, 4):
+        nodes[1].sh(f"qnot-check hammer /net/node2/lab/t {i} {seconds} & :")
+        # The same from the node whose qnotd stops.
+        nodes[2].sh(f"qnot-check hammer /net/node1/lab/t {i} {seconds} & :")
+    start = {i: len(nodes[i].text) for i in (1, 2)}
+    nodes[2].sh(f"kill {nodes[2].qnotd()[0]}")
+    time.sleep(1)
+    out, _ = nodes[2].sh(
+        f"i=0; while [ $i -lt {count} ]; do qnotd -q -o if=vtnet0 & p=$!; "
+        "sleep 1.5; kill $p; wait $p; echo stopped $?; i=$((i+1)); done",
+        count * 15)
+    codes = re.findall(r"stopped (\d+)", out)
+    check(codes == ["0"] * count, f"{codes.count('0')} of {count} stops are clean"
+          + "".join(f", status {c}" for c in codes if c != "0"))
+    nodes[2].sh("qnotd -o if=vtnet0 & :")
+    for i in (1, 2):
+        end = time.time() + seconds + 30
+        while time.time() < end:
+            found = re.findall(r"^(pass|FAIL): (hammer .*)$",
+                               nodes[i].text[start[i]:], re.M)
+            if len(found) == 4:
+                break
+            time.sleep(1)
+        check(len(found) == 4, f"node{i}: {len(found)} of 4 programs ended")
+        for result, what in found:
+            check(result == "pass", f"node{i}: {what}")
+    check(nodes[1].nodes() == names([1, 2]), "node1 lists both nodes")
+
+
 def test_join():
     """How fast a new node is seen. Five rounds in random order."""
     seen, sees = [], []

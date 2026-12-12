@@ -6,20 +6,27 @@
 #define QNOTD_SERVER_H
 
 #include <qnot/transport.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 /* Start the worker threads. Returns 0 or an errno value. */
 int  server_start(void (*log)(int level, const char *fmt, ...));
 
-/* Called once the transport is running; replies are sent through it. */
+/* Called once the transport is running; replies are sent through it. With NULL
+ * it waits until no reply is being sent. */
 void server_set_transport(const struct qnot_transport *t, void *ctx);
 
 /* A message from a peer that carries a request. The buffer is copied; the
- * call does not block on the request. */
-void server_request(const char *peer, const void *buf, size_t len);
+ * call neither blocks on the request nor sends. Returns false if the request
+ * can be neither executed nor answered. */
+bool server_request(const char *peer, const void *buf, size_t len);
 
 /* A peer was lost: interrupt its requests and close everything it had
  * open here. */
 void server_peer_down(const char *peer);
+
+/* Take no more requests, interrupt the running ones, and let go of the
+ * transport. */
+void server_stop(void);
 
 #endif /* QNOTD_SERVER_H */

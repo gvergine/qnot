@@ -7,7 +7,7 @@
  * requests and return _RESMGR_NOREPLY, so that a request that takes long does
  * not hold up the others. The client stays blocked until the reply arrives.
  *
- * Replies arrive on the transport's receive thread, which answers the client
+ * Replies arrive on a receive thread of the transport, which answers the client
  * directly. The exception is an open that leaves something open: the new OCB
  * must be bound to the client's connection, which is done on the dispatch
  * thread. The receive thread hands it over with a pulse.
@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
@@ -101,7 +102,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pending *g_pending;       /* sent, no reply yet */
 static struct pending *g_opened;        /* opened, OCB not bound yet */
 static struct rocb    *g_ocbs;
-static uint32_t        g_next_id = 1;
+static uint32_t        g_next_id;       /* of the last request */
 
 static int g_coid = -1;                 /* to the dispatch channel */
 static int g_open_code;                 /* pulse: look at g_opened */
@@ -121,7 +122,8 @@ static int send_msg(const char *peer, const void *buf, size_t len)
     t = g_t;
     ctx = g_tctx;
     pthread_mutex_unlock(&g_lock);
-    int rc = t ? t->send(ctx, peer, buf, len) : ENOTCONN;
+    struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+    int rc = t ? t->send(ctx, peer, &iov, 1) : ENOTCONN;
     return rc == ENOTCONN ? EHOSTDOWN : rc;
 }
 
@@ -173,7 +175,9 @@ static int request(struct pending *p, unsigned char *buf, size_t len)
 
     /* On the list before it is sent: the reply may arrive at any time. */
     pthread_mutex_lock(&g_lock);
-    h.req_id = p->req_id = g_next_id++;
+    if (++g_next_id == 0)               /* 0: none */
+        g_next_id = 1;
+    h.req_id = p->req_id = g_next_id;
     p->next = g_pending;
     g_pending = p;
     pthread_mutex_unlock(&g_lock);
@@ -990,6 +994,8 @@ void client_set_transport(const struct qnot_transport *t, void *ctx)
 int client_start(dispatch_t *dpp, void (*log)(int level, const char *fmt, ...))
 {
     g_log = log;
+    /* A late reply to the qnotd that ran before this one must not match. */
+    g_next_id = (uint32_t)time(NULL) << 16 ^ (uint32_t)ClockCycles();
 
     iofunc_func_init(0, NULL, _RESMGR_IO_NFUNCS, &g_io_funcs);
     g_io_funcs.read       = io_read;

@@ -23,17 +23,20 @@
 #ifndef QNOT_TRANSPORT_H
 #define QNOT_TRANSPORT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define QNOT_TRANSPORT_ABI     1u
+#define QNOT_TRANSPORT_ABI     2u
 #define QNOT_TRANSPORT_SYMBOL  "qnot_transport_entry"
 #define QNOT_NAME_MAX          63   /* node name length, without the NUL */
 #define QNOT_MSG_MAX           (1u << 20) /* largest message send() accepts */
+#define QNOT_PARTS_MAX         4    /* most parts of a message */
 
 /* Provided by qnotd to the module. The callbacks may be called from any
  * thread of the module, including several at the same time. */
@@ -53,8 +56,13 @@ struct qnot_host {
      * do not overlap. They may come from inside send(). */
     void (*peer_down)(void *arg, const char *name);
 
-    /* A message arrived from a peer. The buffer is valid during the call. */
-    void (*message)(void *arg, const char *peer, const void *buf, size_t len);
+    /* A message arrived from a peer. The buffer is valid during the call. The
+     * messages of one peer come one at a time. None comes after the
+     * peer_down() of the session it belongs to: the module waits for a
+     * running call before it calls peer_down(). message() therefore must not
+     * call send(). It returns false if it cannot handle the message; the
+     * module then ends the session. */
+    bool (*message)(void *arg, const char *peer, const void *buf, size_t len);
 
     /* Diagnostics. level: 0 error, 1 info, 2 debug. */
     void (*log)(void *arg, int level, const char *fmt, ...)
@@ -70,14 +78,16 @@ struct qnot_transport {
      * On success return 0 and set *ctx; on failure return an errno value. */
     int  (*start)(const struct qnot_host *host, const char *opts, void **ctx);
 
-    /* Send one message to a peer, at most QNOT_MSG_MAX bytes. Messages to
+    /* Send one message to a peer, at most QNOT_MSG_MAX bytes, given in at
+     * most QNOT_PARTS_MAX parts. Messages to
      * one peer arrive in the order they were sent. May be called from
      * several threads. Return 0 or an errno value: ENOTCONN if the peer is
      * not known, not up, or was lost during the call; EMSGSIZE if the message
      * is too large. */
-    int  (*send)(void *ctx, const char *peer, const void *buf, size_t len);
+    int  (*send)(void *ctx, const char *peer, const struct iovec *iov, int parts);
 
-    /* Announce departure, stop all threads, free everything. */
+    /* Announce departure, stop all threads, free everything. No send() may
+     * run or start. */
     void (*stop)(void *ctx);
 };
 

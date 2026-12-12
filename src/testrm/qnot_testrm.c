@@ -3,6 +3,8 @@
  * qnot-testrm: a small resource manager to test qnot with.
  *
  *   qnot-testrm            serves /dev/qnot-test until it is stopped
+ *   qnot-testrm -s         serves /dev/qnot-stall, where a read blocks until the
+ *                          client is interrupted
  *   qnot-testrm -c <path>  checks such a device, locally or on another node
  *                          (/net/<node>/dev/qnot-test); exits 0 if it passes
  *
@@ -32,6 +34,7 @@
 #include <sys/neutrino.h>
 
 #define DEVICE     "/dev/qnot-test"
+#define STALLED    "/dev/qnot-stall"
 #define STORE_MAX  65536
 #define BLOCK      8192
 
@@ -48,6 +51,7 @@ struct test_block {
 static iofunc_attr_t g_attr;            /* nbytes: how much of g_store is used */
 static uint8_t       g_store[STORE_MAX];
 static iofunc_notify_t g_notify[3];
+static bool            g_stall;
 
 /* What the device does to a block. Returns the sum of the input bytes. */
 static int transform(const struct test_block *in, struct test_block *out)
@@ -94,6 +98,8 @@ static int t_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     off_t off;
     int rc = iofunc_read_verify(ctp, msg, ocb, NULL);
 
+    if (rc == EOK && g_stall)
+        return _RESMGR_NOREPLY;         /* t_unblock() answers */
     if (rc == EOK)
         rc = get_offset(ctp, msg->i.xtype, ocb->offset, &hdr, &off);
     if (rc != EOK)
@@ -174,7 +180,16 @@ static int t_close_dup(resmgr_context_t *ctp, io_close_t *msg, RESMGR_OCB_T *ocb
     return iofunc_close_dup_default(ctp, msg, ocb);
 }
 
-static int serve(void)
+/* Only reads of the stalled device are ever blocked here. */
+static int t_unblock(resmgr_context_t *ctp, io_pulse_t *msg, RESMGR_OCB_T *ocb)
+{
+    (void)msg;
+    (void)ocb;
+    MsgError(ctp->rcvid, EINTR);
+    return _RESMGR_NOREPLY;
+}
+
+static int serve(const char *device)
 {
     static resmgr_connect_funcs_t connect_funcs;
     static resmgr_io_funcs_t io_funcs;
@@ -195,15 +210,18 @@ static int serve(void)
     io_funcs.notify = t_notify;
     io_funcs.notify64 = t_notify;
     io_funcs.close_dup = t_close_dup;
+    if (g_stall)
+        io_funcs.unblock = t_unblock;
     IOFUNC_NOTIFY_INIT(g_notify);
     iofunc_attr_init(&g_attr, S_IFCHR | 0666, NULL, NULL);
 
     memset(&rattr, 0, sizeof rattr);
     rattr.nparts_max = 1;
     rattr.msg_max_size = 2048;
-    if (resmgr_attach(dpp, &rattr, DEVICE, _FTYPE_ANY, 0, &connect_funcs,
+    if (resmgr_attach(dpp, &rattr, device, _FTYPE_ANY, 0, &connect_funcs,
                       &io_funcs, &g_attr) == -1) {
-        perror("qnot-testrm: resmgr_attach " DEVICE);
+        fprintf(stderr, "qnot-testrm: resmgr_attach %s: %s\n", device,
+                strerror(errno));
         return 1;
     }
     dispatch_context_t *ctp = dispatch_context_alloc(dpp);
@@ -383,10 +401,15 @@ static int check(const char *path)
 int main(int argc, char **argv)
 {
     if (argc == 1)
-        return serve();
+        return serve(DEVICE);
+    if (argc == 2 && strcmp(argv[1], "-s") == 0) {
+        g_stall = true;
+        return serve(STALLED);
+    }
     if (argc == 3 && strcmp(argv[1], "-c") == 0)
         return check(argv[2]);
     fprintf(stderr, "usage: qnot-testrm            serve " DEVICE "\n"
+                    "       qnot-testrm -s         serve " STALLED ", which never answers a read\n"
                     "       qnot-testrm -c <path>  check such a device\n");
     return 1;
 }

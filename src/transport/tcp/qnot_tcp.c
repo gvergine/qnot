@@ -57,7 +57,8 @@
 #define SEND_TIMEOUT  10               /* seconds, a peer that takes no data */
 #define MSG_MAX       128              /* announcement datagram */
 #define CONNECT_MS    1000
-#define RECV_TIMEOUT  2                /* seconds, to finish a started frame */
+#define FRAME_MS      10000            /* for a whole frame to arrive */
+#define RECV_TIMEOUT  2                /* seconds, one recv(); see read_full() */
 
 #define FRAME_HELLO   1
 #define FRAME_DATA    2
@@ -84,6 +85,8 @@ struct peer {
     bool            up;
     char            name[QNOT_NAME_MAX + 1];
     char            instance[INSTANCE_MAX + 1];
+    char            ended[INSTANCE_MAX + 1];  /* stopped or replaced */
+    uint64_t        ended_ms;                 /* when */
     char            addr[INET_ADDRSTRLEN];
     struct in_addr  in;
     uint64_t        last_ms;
@@ -93,12 +96,20 @@ struct peer {
     uint32_t        out_session;      /* the session out_fd belongs to */
 };
 
-/* An incoming connection. The table is changed by the receive thread only,
- * with tcp_ctx.lock held. */
+/*
+ * An incoming connection, with a thread that reads it. So a peer that sends
+ * slowly, or stops in the middle of a frame, does not delay the others.
+ * Protected by tcp_ctx.lock; fd and peer change only in the thread itself.
+ */
 struct conn {
+    struct tcp_ctx *ctx;
+    bool         used;
     int          fd;
     struct peer *peer;                /* NULL until its HELLO */
     bool         dead;                /* from a session that is over */
+    bool         busy;                /* in host.message() */
+    unsigned char *buf;               /* of the thread; grows up to QNOT_MSG_MAX */
+    size_t       size;
 };
 
 struct tcp_ctx {
@@ -116,11 +127,11 @@ struct tcp_ctx {
 
     int              listen_fd;
     uint16_t         tport;            /* TCP port, network byte order */
-    int              wake[2];          /* pipe: wakes the receive thread */
-    pthread_t        rx_thread;
+    int              wake[2];          /* pipe: wakes the accept thread */
+    pthread_t        accept_thread;
     struct conn      conns[MAX_CONNS];
-    int              nconns;
-    unsigned char   *rxbuf;            /* QNOT_MSG_MAX bytes */
+    int              nconns;           /* used ones */
+    pthread_cond_t   conn_cond;        /* a message() returned, a thread ended */
 };
 
 static uint64_t now_ms(void)
@@ -221,7 +232,7 @@ static struct peer *peer_find(struct tcp_ctx *c, const char *name, bool create)
     return freeslot;
 }
 
-static void wake_rx(struct tcp_ctx *c)
+static void wake_accept(struct tcp_ctx *c)
 {
     (void)!write(c->wake[1], "x", 1);
 }
@@ -235,15 +246,20 @@ static void session_down_locked(struct tcp_ctx *c, struct peer *p)
         p->up = false;
         p->session++;
         /* shutdown() also ends a send() that is blocked. The sockets are
-         * closed by the next sender and by the receive thread. */
+         * closed by the next sender and by the thread of the connection. */
         if (p->out_fd >= 0)
             shutdown(p->out_fd, SHUT_RDWR);
-        for (int i = 0; i < c->nconns; i++) {
-            if (c->conns[i].peer == p && !c->conns[i].dead) {
-                c->conns[i].dead = true;
-                shutdown(c->conns[i].fd, SHUT_RDWR);
+        for (int i = 0; i < MAX_CONNS; i++) {
+            struct conn *k = &c->conns[i];
+            if (k->used && k->peer == p && !k->dead) {
+                k->dead = true;
+                shutdown(k->fd, SHUT_RDWR);
             }
         }
+        /* No message of this session after peer_down(). */
+        for (int i = 0; i < MAX_CONNS; i++)
+            while (c->conns[i].busy && c->conns[i].peer == p)
+                pthread_cond_wait(&c->conn_cond, &c->lock);
     }
     pthread_mutex_unlock(&c->lock);
     if (was_up)
@@ -262,11 +278,19 @@ static void session_down(struct tcp_ctx *c, struct peer *p, uint32_t session)
     pthread_mutex_unlock(&c->event_lock);
 }
 
+/* A peer stopped, or restarted with another instance. What is still on its way
+ * from the old one is ignored, see heard(). Caller holds both locks. */
+static void instance_ended(struct peer *p)
+{
+    memcpy(p->ended, p->instance, sizeof p->ended);
+    p->ended_ms = now_ms();
+}
+
 /*
  * A HELLO from a peer, as a datagram or as the first frame of a connection.
- * conn is that connection, else NULL.
+ * conn is that connection, else NULL. Returns false if it was ignored.
  */
-static void heard(struct tcp_ctx *c, const char *name, const char *inst,
+static bool heard(struct tcp_ctx *c, const char *name, const char *inst,
                   struct in_addr from, struct conn *conn)
 {
     pthread_mutex_lock(&c->event_lock);
@@ -276,16 +300,26 @@ static void heard(struct tcp_ctx *c, const char *name, const char *inst,
         pthread_mutex_unlock(&c->lock);
         pthread_mutex_unlock(&c->event_lock);
         c->host.log(c->host.arg, 0, "qnot-tcp: peer table full, ignoring %s", name);
-        return;
+        return false;
+    }
+    /* A delayed HELLO of an instance that is gone. Only for a while: with two
+     * nodes of the same name, the one that stays must come through. */
+    if (strcmp(p->ended, inst) == 0 &&
+        now_ms() - p->ended_ms < c->host.lost_ms) {
+        pthread_mutex_unlock(&c->lock);
+        pthread_mutex_unlock(&c->event_lock);
+        return false;
     }
     /* Restarted before it was missed, or moved to another address. */
     bool over = p->up && (strcmp(p->instance, inst) != 0 ||
                           p->in.s_addr != from.s_addr);
     /* A peer opens one connection per session: with a second one, it has
      * started a new session. */
-    for (int i = 0; conn && i < c->nconns; i++)
-        if (c->conns[i].peer == p && !c->conns[i].dead)
+    for (int i = 0; conn && i < MAX_CONNS; i++)
+        if (c->conns[i].used && c->conns[i].peer == p && !c->conns[i].dead)
             over = true;
+    if (p->instance[0] && strcmp(p->instance, inst) != 0)
+        instance_ended(p);
     pthread_mutex_unlock(&c->lock);
 
     if (over)
@@ -304,6 +338,7 @@ static void heard(struct tcp_ctx *c, const char *name, const char *inst,
     if (!was_up)
         c->host.peer_up(c->host.arg, p->name, p->addr);
     pthread_mutex_unlock(&c->event_lock);
+    return true;
 }
 
 /* Split "<name> <instance>", with an optional newline. */
@@ -329,14 +364,18 @@ static void handle_datagram(struct tcp_ctx *c, char *buf, size_t len,
         strcmp(name, c->host.node_name) == 0)   /* our own announcement */
         return;
     if (hello) {
-        heard(c, name, inst, from->sin_addr, NULL);
+        (void)heard(c, name, inst, from->sin_addr, NULL);
         return;
     }
     pthread_mutex_lock(&c->event_lock);
     pthread_mutex_lock(&c->lock);
     struct peer *p = peer_find(c, name, false);
+    /* A delayed BYE of an earlier instance does not concern the current one. */
+    bool current = p && strcmp(p->instance, inst) == 0;
+    if (current)
+        instance_ended(p);
     pthread_mutex_unlock(&c->lock);
-    if (p)
+    if (current)
         session_down_locked(c, p);
     pthread_mutex_unlock(&c->event_lock);
 }
@@ -347,7 +386,7 @@ static void expire_peers(struct tcp_ctx *c, uint64_t now)
         struct peer *p = &c->peers[i];
         pthread_mutex_lock(&c->lock);
         uint32_t session = p->session;
-        /* last_ms may be newer than now: heard() runs on two threads. */
+        /* last_ms may be newer than now: heard() runs on several threads. */
         bool lost = p->used && p->up && now > p->last_ms &&
                     now - p->last_ms > c->host.lost_ms;
         pthread_mutex_unlock(&c->lock);
@@ -393,7 +432,8 @@ static void *discovery_thread(void *arg)
 /* TCP frames                                                          */
 /* ------------------------------------------------------------------ */
 
-static int write_frame(int fd, uint16_t type, const void *buf, size_t len)
+static int write_frame(int fd, uint16_t type, const struct iovec *parts,
+                       int nparts, size_t len)
 {
     unsigned char hdr[8];
     uint32_t nlen = htonl((uint32_t)len);
@@ -402,11 +442,13 @@ static int write_frame(int fd, uint16_t type, const void *buf, size_t len)
     memcpy(hdr + 4, &ntype, 2);
     memset(hdr + 6, 0, 2);
 
-    struct iovec iov[2] = {
+    struct iovec iov[1 + QNOT_PARTS_MAX] = {
         { .iov_base = hdr, .iov_len = sizeof hdr },
-        { .iov_base = (void *)buf, .iov_len = len },
     };
-    struct msghdr mh = { .msg_iov = iov, .msg_iovlen = len ? 2 : 1 };
+    struct msghdr mh = { .msg_iov = iov, .msg_iovlen = 1 };
+    for (int i = 0; i < nparts; i++)
+        if (parts[i].iov_len)
+            iov[mh.msg_iovlen++] = parts[i];
     size_t total = sizeof hdr + len;
 
     while (total > 0) {
@@ -433,16 +475,22 @@ static int write_frame(int fd, uint16_t type, const void *buf, size_t len)
     return 0;
 }
 
-/* Read exactly len bytes. 0 on success, else an errno value (EPIPE on EOF). */
-static int read_full(int fd, void *buf, size_t len)
+/*
+ * Read exactly len bytes before the deadline. 0 on success, else an errno
+ * value (EPIPE on EOF). SO_RCVTIMEO bounds one recv() only: a sender that
+ * trickles bytes would pass it, so the time is checked after each.
+ */
+static int read_full(int fd, void *buf, size_t len, uint64_t deadline)
 {
     unsigned char *p = buf;
     while (len > 0) {
+        if (now_ms() >= deadline)
+            return ETIMEDOUT;
         ssize_t n = recv(fd, p, len, 0);
         if (n == 0)
             return EPIPE;
         if (n < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             return errno;
         }
@@ -499,61 +547,110 @@ static int connect_peer(struct in_addr addr, uint16_t port)
 }
 
 /* ------------------------------------------------------------------ */
-/* Receive thread: accepts connections and delivers DATA frames         */
+/* Incoming connections                                                */
 /* ------------------------------------------------------------------ */
 
-static void conn_close(struct tcp_ctx *c, int i)
+static bool conn_dead(struct conn *k)
 {
-    pthread_mutex_lock(&c->lock);
-    struct peer *p = c->conns[i].dead ? NULL : c->conns[i].peer;
-    uint32_t session = p ? p->session : 0;
-    close(c->conns[i].fd);
-    c->conns[i] = c->conns[--c->nconns];
-    pthread_mutex_unlock(&c->lock);
-    if (p)
-        session_down(c, p, session);    /* the peer ended it */
+    pthread_mutex_lock(&k->ctx->lock);
+    bool dead = k->dead;
+    pthread_mutex_unlock(&k->ctx->lock);
+    return dead;
 }
 
-/* Read one frame from connection i, or close it. */
-static void conn_read(struct tcp_ctx *c, int i)
+/* Pass a message on, unless the session is over. */
+static bool conn_deliver(struct conn *k, size_t len)
 {
-    struct conn *k = &c->conns[i];
+    struct tcp_ctx *c = k->ctx;
+
+    pthread_mutex_lock(&c->lock);
+    bool ok = !k->dead;
+    k->busy = ok;
+    pthread_mutex_unlock(&c->lock);
+    if (!ok)
+        return false;
+    ok = c->host.message(c->host.arg, k->peer->name, k->buf, len);
+    pthread_mutex_lock(&c->lock);
+    k->busy = false;
+    if (k->dead)
+        pthread_cond_broadcast(&c->conn_cond);
+    pthread_mutex_unlock(&c->lock);
+    if (!ok)
+        c->host.log(c->host.arg, 0, "qnot-tcp: message of %s refused",
+                    k->peer->name);
+    return ok;
+}
+
+/* Read and handle one frame. Returns false if the connection is to be closed.
+ * A frame that has started must arrive in full within FRAME_MS, and so must
+ * the HELLO after the connection was accepted. */
+static bool conn_read(struct conn *k, uint64_t accepted)
+{
+    struct tcp_ctx *c = k->ctx;
+    struct pollfd pfd = { .fd = k->fd, .events = POLLIN };
     unsigned char hdr[8];
     uint32_t len;
     uint16_t type;
 
-    pthread_mutex_lock(&c->lock);
-    bool dead = k->dead;
-    pthread_mutex_unlock(&c->lock);
-    if (dead || read_full(k->fd, hdr, sizeof hdr) != 0)
-        goto drop;
+    if (k->peer)                        /* wait for the next frame */
+        while (poll(&pfd, 1, -1) < 0)
+            if (errno != EINTR)
+                return false;
+    uint64_t deadline = (k->peer ? now_ms() : accepted) + FRAME_MS;
+    if (conn_dead(k) || read_full(k->fd, hdr, sizeof hdr, deadline) != 0)
+        return false;
     memcpy(&len, hdr, 4);
     memcpy(&type, hdr + 4, 2);
     len = ntohl(len);
     type = ntohs(type);
-    if (len > QNOT_MSG_MAX)
-        goto drop;
-    if (read_full(k->fd, c->rxbuf, len) != 0)
-        goto drop;
-
-    if (type == FRAME_HELLO && !k->peer && len < MSG_MAX) {
-        char text[MSG_MAX], *name, *inst;
-        struct sockaddr_in from;
-        socklen_t fromlen = sizeof from;
-        memcpy(text, c->rxbuf, len);
-        text[len] = '\0';
-        if (!parse_hello(text, &name, &inst) ||
-            getpeername(k->fd, (struct sockaddr *)&from, &fromlen) != 0)
-            goto drop;
-        heard(c, name, inst, from.sin_addr, k);
-        if (k->peer)
-            return;
-    } else if (type == FRAME_DATA && k->peer) {
-        c->host.message(c->host.arg, k->peer->name, c->rxbuf, len);
-        return;
+    if (type == FRAME_HELLO ? k->peer || len >= MSG_MAX
+                            : type != FRAME_DATA || !k->peer || len > QNOT_MSG_MAX)
+        return false;
+    if (len > k->size) {
+        unsigned char *buf = realloc(k->buf, len);
+        if (!buf)
+            return false;
+        k->buf = buf;
+        k->size = len;
     }
-drop:
-    conn_close(c, i);
+    if (read_full(k->fd, k->buf, len, deadline) != 0)
+        return false;
+    if (type == FRAME_DATA)
+        return conn_deliver(k, len);
+
+    char text[MSG_MAX], *name, *inst;
+    struct sockaddr_in from;
+    socklen_t fromlen = sizeof from;
+    memcpy(text, k->buf, len);
+    text[len] = '\0';
+    return parse_hello(text, &name, &inst) &&
+           getpeername(k->fd, (struct sockaddr *)&from, &fromlen) == 0 &&
+           heard(c, name, inst, from.sin_addr, k);
+}
+
+static void *conn_thread(void *arg)
+{
+    struct conn *k = arg;
+    struct tcp_ctx *c = k->ctx;
+    uint64_t accepted = now_ms();
+
+    while (conn_read(k, accepted))
+        ;
+    pthread_mutex_lock(&c->lock);
+    struct peer *p = k->dead || atomic_load(&c->stopping) ? NULL : k->peer;
+    uint32_t session = p ? p->session : 0;
+    pthread_mutex_unlock(&c->lock);
+    if (p)
+        session_down(c, p, session);    /* the peer ended it, or an error */
+
+    free(k->buf);
+    pthread_mutex_lock(&c->lock);
+    close(k->fd);
+    *k = (struct conn){ .fd = -1 };
+    c->nconns--;
+    pthread_cond_broadcast(&c->conn_cond);
+    pthread_mutex_unlock(&c->lock);     /* tcp_stop() may free c now */
+    return NULL;
 }
 
 /* Nothing is ever received on an outgoing connection: if it is readable, the
@@ -576,46 +673,59 @@ static void check_out_fd(struct tcp_ctx *c, struct peer *p, int fd)
 
 static void accept_one(struct tcp_ctx *c)
 {
+    struct conn *k = NULL;
+    pthread_t th;
     int fd = accept(c->listen_fd, NULL, NULL);
     if (fd < 0)
         return;
-    if (c->nconns == MAX_CONNS) {
-        c->host.log(c->host.arg, 0, "qnot-tcp: too many connections");
-        close(fd);
-        return;
-    }
-    /* A started frame must arrive in full within RECV_TIMEOUT. */
     struct timeval tv = { .tv_sec = RECV_TIMEOUT };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     set_nosigpipe(fd);
+
     pthread_mutex_lock(&c->lock);
-    c->conns[c->nconns++] = (struct conn){ .fd = fd };
+    for (int i = 0; i < MAX_CONNS && !k; i++)
+        if (!c->conns[i].used)
+            k = &c->conns[i];
+    int rc = EMFILE;
+    if (k) {
+        *k = (struct conn){ .ctx = c, .used = true, .fd = fd };
+        rc = pthread_create(&th, NULL, conn_thread, k);
+        if (rc == 0) {
+            pthread_detach(th);
+            c->nconns++;
+        } else {
+            *k = (struct conn){ .fd = -1 };
+        }
+    }
     pthread_mutex_unlock(&c->lock);
+    if (rc) {
+        c->host.log(c->host.arg, 0, "qnot-tcp: connection refused: %s", strerror(rc));
+        close(fd);
+    }
 }
 
-static void *rx_thread(void *arg)
+/* Accepts connections and watches the outgoing ones. */
+static void *accept_thread(void *arg)
 {
     struct tcp_ctx *c = arg;
-    struct pollfd pfd[2 + MAX_CONNS + MAX_PEERS];
+    struct pollfd pfd[2 + MAX_PEERS];
     struct peer *out[MAX_PEERS];
 
     while (!atomic_load(&c->stopping)) {
-        int n = c->nconns, nout = 0;
+        int nout = 0;
         pfd[0] = (struct pollfd){ .fd = c->wake[0], .events = POLLIN };
         pfd[1] = (struct pollfd){ .fd = c->listen_fd, .events = POLLIN };
-        for (int i = 0; i < n; i++)
-            pfd[2 + i] = (struct pollfd){ .fd = c->conns[i].fd, .events = POLLIN };
         pthread_mutex_lock(&c->lock);
         for (int i = 0; i < MAX_PEERS; i++) {
             struct peer *p = &c->peers[i];
             if (!p->up || p->out_fd < 0 || p->out_session != p->session)
                 continue;
-            pfd[2 + n + nout] = (struct pollfd){ .fd = p->out_fd, .events = POLLIN };
+            pfd[2 + nout] = (struct pollfd){ .fd = p->out_fd, .events = POLLIN };
             out[nout++] = p;
         }
         pthread_mutex_unlock(&c->lock);
 
-        if (poll(pfd, (nfds_t)(2 + n + nout), -1) < 0) {
+        if (poll(pfd, (nfds_t)(2 + nout), -1) < 0) {
             if (errno == EINTR)
                 continue;
             break;
@@ -625,12 +735,8 @@ static void *rx_thread(void *arg)
             (void)!read(c->wake[0], b, sizeof b);
         }
         for (int i = 0; i < nout; i++)
-            if (pfd[2 + n + i].revents)
-                check_out_fd(c, out[i], pfd[2 + n + i].fd);
-        /* Walk backwards: conn_close() moves the last entry into slot i. */
-        for (int i = n - 1; i >= 0; i--)
             if (pfd[2 + i].revents)
-                conn_read(c, i);
+                check_out_fd(c, out[i], pfd[2 + i].fd);
         if (pfd[1].revents & POLLIN)
             accept_one(c);
     }
@@ -658,7 +764,7 @@ static void ctx_free(struct tcp_ctx *c)
     }
     pthread_mutex_destroy(&c->event_lock);
     pthread_mutex_destroy(&c->lock);
-    free(c->rxbuf);
+    pthread_cond_destroy(&c->conn_cond);
     free(c);
 }
 
@@ -679,6 +785,18 @@ static int open_listener(struct tcp_ctx *c, unsigned long tport)
         return errno;
     c->tport = sa.sin_port;
     return 0;
+}
+
+/* End the threads of the connections. accept_thread has ended. */
+static void conns_stop(struct tcp_ctx *c)
+{
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (c->conns[i].used)
+            shutdown(c->conns[i].fd, SHUT_RDWR);
+    while (c->nconns > 0)
+        pthread_cond_wait(&c->conn_cond, &c->lock);
+    pthread_mutex_unlock(&c->lock);
 }
 
 static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp)
@@ -726,11 +844,9 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
         pthread_mutex_init(&c->peers[i].send_lock, NULL);
         c->peers[i].out_fd = -1;
     }
-    c->rxbuf = malloc(QNOT_MSG_MAX);
-    if (!c->rxbuf) {
-        rc = ENOMEM;
-        goto fail;
-    }
+    pthread_cond_init(&c->conn_cond, NULL);
+    for (int i = 0; i < MAX_CONNS; i++)
+        c->conns[i].fd = -1;
 
     c->group.sin_family = AF_INET;
     c->group.sin_port = htons((uint16_t)portnum);
@@ -791,14 +907,15 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
     host->log(host->arg, 1, "qnot-tcp: %s on %s, group %s:%lu, tcp port %u",
               host->node_name, ifa, group, portnum, (unsigned)ntohs(c->tport));
 
-    rc = pthread_create(&c->rx_thread, NULL, rx_thread, c);
+    rc = pthread_create(&c->accept_thread, NULL, accept_thread, c);
     if (rc)
         goto fail;
     rc = pthread_create(&c->thread, NULL, discovery_thread, c);
     if (rc) {
         atomic_store(&c->stopping, true);
-        wake_rx(c);
-        pthread_join(c->rx_thread, NULL);
+        wake_accept(c);
+        pthread_join(c->accept_thread, NULL);
+        conns_stop(c);
         goto fail;
     }
     *ctxp = c;
@@ -821,11 +938,16 @@ static void set_out_fd(struct tcp_ctx *c, struct peer *p, int fd, uint32_t sessi
         close(old);
 }
 
-static int tcp_send(void *ctx, const char *peer, const void *buf, size_t len)
+static int tcp_send(void *ctx, const char *peer, const struct iovec *iov, int parts)
 {
     struct tcp_ctx *c = ctx;
+    size_t len = 0;
     int rc = 0;
 
+    if (parts < 0 || parts > QNOT_PARTS_MAX)
+        return EINVAL;
+    for (int i = 0; i < parts; i++)
+        len += iov[i].iov_len;
     if (len > QNOT_MSG_MAX)
         return EMSGSIZE;
 
@@ -851,9 +973,10 @@ static int tcp_send(void *ctx, const char *peer, const void *buf, size_t len)
             char hello[MSG_MAX];
             int n = snprintf(hello, sizeof hello, "%s %s", c->host.node_name,
                              c->instance);
-            rc = write_frame(fd, FRAME_HELLO, hello, (size_t)n);
+            struct iovec part = { .iov_base = hello, .iov_len = (size_t)n };
+            rc = write_frame(fd, FRAME_HELLO, &part, 1, (size_t)n);
             set_out_fd(c, p, fd, session);
-            wake_rx(c);                 /* it watches the new connection */
+            wake_accept(c);             /* it watches the new connection */
         }
     }
     /* The session may have ended while this thread waited or connected. */
@@ -861,7 +984,7 @@ static int tcp_send(void *ctx, const char *peer, const void *buf, size_t len)
     bool current = p->up && p->session == session;
     pthread_mutex_unlock(&c->lock);
     if (rc == 0 && current)
-        rc = write_frame(p->out_fd, FRAME_DATA, buf, len);
+        rc = write_frame(p->out_fd, FRAME_DATA, iov, parts, len);
     if (rc || !current)
         set_out_fd(c, p, -1, 0);
     pthread_mutex_unlock(&p->send_lock);
@@ -881,12 +1004,11 @@ static void tcp_stop(void *ctx)
     if (!c)
         return;
     atomic_store(&c->stopping, true);
-    wake_rx(c);
+    wake_accept(c);
     pthread_join(c->thread, NULL);
-    pthread_join(c->rx_thread, NULL);
+    pthread_join(c->accept_thread, NULL);
+    conns_stop(c);
     announce(c, "BYE");
-    for (int i = 0; i < c->nconns; i++)
-        close(c->conns[i].fd);
     ctx_free(c);
 }
 

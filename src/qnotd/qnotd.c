@@ -162,19 +162,20 @@ static void host_peer_down(void *arg, const char *name)
     client_peer_down(name);
 }
 
-static void host_message(void *arg, const char *peer, const void *buf, size_t len)
+static bool host_message(void *arg, const char *peer, const void *buf, size_t len)
 {
     struct qnot_hdr h;
     (void)arg;
     if (len < sizeof h)
-        return;
+        return false;
     memcpy(&h, buf, sizeof h);
     if (h.type == QNOT_EVENT)
         client_event(peer, &h);
     else if (!(h.type & QNOT_REPLY))
-        server_request(peer, buf, len);
+        return server_request(peer, buf, len);
     else
         client_reply(peer, buf, len);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -626,7 +627,9 @@ int main(int argc, char **argv)
     }
 
     logf_(1, "stopping");
-    server_set_transport(NULL, NULL);
+    /* Nothing may send any more when the transport stops. The client side
+     * sends on this thread only. */
+    server_stop();
     client_set_transport(NULL, NULL);
     if (t)
         t->stop(tctx);

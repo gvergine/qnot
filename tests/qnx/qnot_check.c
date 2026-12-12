@@ -16,13 +16,29 @@
  *   snowball <id>        rolls a 1 MiB file over all nodes in /net and back,
  *                        until stopped; prints a SNOW line every 5 s
  *
+ *   interrupt <path> <n> n reads that block and are interrupted
+ *   flood <path> <n> <s> n threads open and read at once; after s seconds each
+ *                        read is interrupted
+ *   hammer <dir> <id> <s>  small operations on a file for s seconds, whatever
+ *                        fails
+ *   race <addr> <path> <n>  speaks the protocol of qnotd, which must not run on
+ *                        this node: n reads of path on another node, each with
+ *                        a CANCEL right behind it
+ *   udp <text>           sends an announcement to the group of qnot-tcp
+ *   trickle <addr> <s>   connects to a qnot-tcp and sends a frame, one byte per
+ *                        second, for s seconds or until it is disconnected
+ *
  * Prints "pass: ..." or "FAIL: ..." per check. Exits with 0 if all pass.
  */
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -36,8 +52,11 @@
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+#include "qnotd/proto.h"
 
 static int g_failed;
 
@@ -554,6 +573,290 @@ static _Noreturn void cmd_snowball(const char *id)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Faults and load                                                     */
+/* ------------------------------------------------------------------ */
+
+/* A read that a timeout of the kernel interrupts. The timeout starts with the
+ * read, so unlike a signal it cannot come before it. */
+static ssize_t read_for(int fd, uint64_t ns)
+{
+    char c;
+    struct sigevent ev;
+    SIGEV_UNBLOCK_INIT(&ev);
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, &ev,
+                 &ns, NULL);
+    return read(fd, &c, 1);
+}
+
+static int cmd_interrupt(const char *path, int n)
+{
+    int fd = open(path, O_RDONLY), i, wrong = 0, late = 0;
+    double longest = 0;
+
+    if (fd < 0)
+        return !check(false, "open %s", path);
+    for (i = 0; i < n; i++) {
+        /* Up to 1 ms: before, while and after the read reaches the server. */
+        uint64_t ns = 1000 + (uint64_t)rand() % 1000000;
+        double t = now();
+        ssize_t r = read_for(fd, ns);
+        t = now() - t - (double)ns / 1e9;
+        wrong += r != -1 || (errno != EINTR && errno != ETIMEDOUT);
+        late += t > 0.5;
+        if (t > longest)
+            longest = t;
+    }
+    errno = 0;
+    check(wrong == 0 && late == 0, "%d interrupted reads: %d wrong, %d later than "
+          "0.5 s, longest %.3f s", n, wrong, late, longest);
+    close(fd);
+    return g_failed;
+}
+
+static const char *g_path;
+static int g_seconds;
+
+/* Returns the errno value of the open or of the read. */
+static void *flood_thread(void *arg)
+{
+    (void)arg;
+    int fd = open(g_path, O_RDONLY);
+    if (fd < 0)
+        return (void *)(intptr_t)errno;
+    errno = 0;
+    (void)read_for(fd, (uint64_t)g_seconds * 1000000000u);
+    int err = errno;
+    close(fd);
+    return (void *)(intptr_t)err;
+}
+
+static int cmd_flood(const char *path, int n, int seconds)
+{
+    pthread_t *th = calloc((size_t)n, sizeof *th);
+    int refused = 0, ended = 0, other = 0;
+
+    g_path = path;
+    g_seconds = seconds;
+    double t = now();
+    for (int i = 0; i < n; i++)
+        if (!th || pthread_create(&th[i], NULL, flood_thread, NULL) != 0)
+            return !check(false, "start %d threads", n);
+    for (int i = 0; i < n; i++) {
+        void *err;
+        pthread_join(th[i], &err);
+        int e = (int)(intptr_t)err;
+        refused += e == EAGAIN;
+        ended += e == EINTR || e == ETIMEDOUT;
+        other += e != EAGAIN && e != EINTR && e != ETIMEDOUT;
+    }
+    free(th);
+    check(other == 0, "%d clients at once: %d refused, %d interrupted, %d other "
+          "errors, %.1f s", n, refused, ended, other, now() - t);
+    return g_failed;
+}
+
+static int cmd_hammer(const char *dir, const char *id, int seconds)
+{
+    char path[PATH_MAX], name[64], buf[1000];
+    unsigned ok = 0, failed = 0, bad = 0;
+    double end = now() + seconds, longest = 0;
+
+    snprintf(name, sizeof name, "hammer%s", id);
+    join(path, dir, name);
+    while (now() < end) {
+        struct stat st;
+        double t = now();
+        memset(buf, 'a' + (int)(ok % 26), sizeof buf);
+        char c = buf[0];
+        int fd = open(path, O_RDWR | O_CREAT, 0644);
+        bool good = fd >= 0;
+        for (int i = 0; good && i < 20; i++) {
+            good = pwrite(fd, buf, sizeof buf, 0) == sizeof buf &&
+                   pread(fd, buf, sizeof buf, 0) == sizeof buf &&
+                   stat(path, &st) == 0;
+            if (good && (buf[0] != c || buf[sizeof buf - 1] != c))
+                bad++;
+        }
+        if (fd >= 0)
+            close(fd);
+        t = now() - t;
+        if (t > longest)
+            longest = t;
+        if (good) {
+            ok++;
+        } else {
+            failed++;
+            usleep(10000);
+        }
+    }
+    errno = 0;
+    check(ok > 0 && bad == 0, "hammer %s: %u rounds, %u failed, %u with wrong "
+          "data, longest %.1f s", id, ok, failed, bad, longest);
+    return g_failed;
+}
+
+static int cmd_udp(const char *text)
+{
+    char msg[128];
+    unsigned char ttl = 1;
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(7790) };
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int n = snprintf(msg, sizeof msg, "%s\n", text);
+
+    inet_pton(AF_INET, "239.255.42.1", &to.sin_addr);
+    /* There is no default route in the lab: name the interface. */
+    char host[64] = "";
+    struct in_addr own = { 0 };
+    gethostname(host, sizeof host - 1);
+    snprintf(host, sizeof host, "10.0.0.%c", host[0] ? host[strlen(host) - 1] : '1');
+    inet_pton(AF_INET, host, &own);
+    if (fd < 0 || setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &own, sizeof own) != 0 ||
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) != 0 ||
+        sendto(fd, msg, (size_t)n, 0, (struct sockaddr *)&to, sizeof to) != n)
+        return !check(false, "send \"%s\"", text);
+    close(fd);
+    return 0;
+}
+
+static int cmd_trickle(const char *addr, int seconds)
+{
+    /* The header of a HELLO frame of 100 bytes. */
+    static const unsigned char hdr[8] = { 0, 0, 0, 100, 0, 1, 0, 0 };
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(7791) };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    signal(SIGPIPE, SIG_IGN);
+    inet_pton(AF_INET, addr, &to.sin_addr);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof to) != 0 ||
+        write(fd, hdr, sizeof hdr) != sizeof hdr)
+        return !check(false, "connect to %s", addr);
+    printf("trickling\n");
+    double t = now();
+    while (now() - t < seconds) {
+        char c;
+        sleep(1);
+        if (recv(fd, &c, 1, MSG_DONTWAIT) == 0 || write(fd, "x", 1) != 1)
+            break;
+    }
+    t = now() - t;
+    errno = 0;
+    check(t < seconds, "a frame that trickles is cut off after %.0f s", t);
+    close(fd);
+    return g_failed;
+}
+
+static bool get(int fd, void *buf, size_t len)
+{
+    return recv(fd, buf, len, MSG_WAITALL) == (ssize_t)len;
+}
+
+/* One DATA frame with a request. Returns its size. */
+static size_t frame(unsigned char *out, const struct qnot_hdr *h,
+                    const void *body, size_t len)
+{
+    uint32_t n = htonl((uint32_t)(sizeof *h + len));
+    uint16_t type[2] = { htons(2), 0 };
+    memcpy(out, &n, 4);
+    memcpy(out + 4, type, 4);
+    memcpy(out + 8, h, sizeof *h);
+    if (len)
+        memcpy(out + 8 + sizeof *h, body, len);
+    return 8 + sizeof *h + len;
+}
+
+/* The next reply. Data that comes with it is skipped. */
+static bool get_reply(int fd, struct qnot_hdr *h)
+{
+    unsigned char head[8], rest[256];
+    uint32_t n;
+    if (!get(fd, head, sizeof head))
+        return false;
+    memcpy(&n, head, 4);
+    n = ntohl(n);
+    if (n < sizeof *h || n > sizeof rest || !get(fd, rest, n))
+        return false;
+    memcpy(h, rest, sizeof *h);
+    return true;
+}
+
+static int cmd_race(const char *addr, const char *path, int n)
+{
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(7791) };
+    struct sockaddr_in any = { .sin_family = AF_INET, .sin_port = htons(7791) };
+    struct timeval tv = { .tv_sec = 5 };
+    int one = 1, i, wrong = 0, late = 0, in = -1;
+    unsigned char buf[512];
+    struct qnot_hdr h = { .type = QNOT_CONNECT, .req_id = 1 };
+    double longest = 0, hello = now();
+
+    inet_pton(AF_INET, addr, &to.sin_addr);
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int out = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(out, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (bind(lfd, (struct sockaddr *)&any, sizeof any) != 0 ||
+        listen(lfd, 1) != 0 ||
+        connect(out, (struct sockaddr *)&to, sizeof to) != 0)
+        return !check(false, "connect to %s", addr);
+
+    /* HELLO, and an open for reading. */
+    static const char name[] = "racer 1";
+    uint32_t len = htonl(sizeof name - 1);
+    uint16_t type[2] = { htons(1), 0 };
+    memcpy(buf, &len, 4);
+    memcpy(buf + 4, type, 4);
+    memcpy(buf + 8, name, sizeof name - 1);
+    bool ok = write(out, buf, 8 + sizeof name - 1) == 8 + sizeof name - 1;
+    unsigned char body[256];
+    struct qnot_connect c = { .op = QNOT_C_OPEN, .ioflag = _IO_FLAG_RD };
+    size_t plen = strlen(path + 1) + 1;
+    memcpy(body, &c, sizeof c);
+    memcpy(body + sizeof c, path + 1, plen);
+    body[sizeof c + plen] = '\0';
+    size_t size = frame(buf, &h, body, sizeof c + plen + 1);
+    ok = ok && write(out, buf, size) == (ssize_t)size &&
+         (in = accept(lfd, NULL, NULL)) >= 0;
+    setsockopt(in, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ok = ok && get(in, buf, 4);         /* the HELLO of the peer */
+    memcpy(&len, buf, 4);
+    ok = ok && get(in, buf, 4 + ntohl(len)) && get_reply(in, &h) && h.status >= 0;
+    if (!ok)
+        return !check(false, "open %s on %s: status %d", path, addr, (int)h.status);
+
+    uint32_t handle = h.handle;
+    struct _io_read r = { .type = _IO_READ, .combine_len = sizeof r, .nbytes = 1 };
+    for (i = 0; i < n; i++) {
+        h = (struct qnot_hdr){ .type = QNOT_IO, .req_id = (uint32_t)i + 2,
+                               .handle = handle, .status = 1 };
+        size = frame(buf, &h, &r, sizeof r);
+        if (write(out, buf, size) != (ssize_t)size)
+            break;
+        /* The CANCEL comes 0 to 60 us later. */
+        double t = now(), gap = (i % 61) / 1e6;
+        while (now() - t < gap)
+            ;
+        h.type = QNOT_CANCEL;
+        size = frame(buf, &h, NULL, 0);
+        t = now();
+        if (write(out, buf, size) != (ssize_t)size || !get_reply(in, &h))
+            break;                      /* no reply within 5 s */
+        t = now() - t;
+        wrong += h.req_id != (uint32_t)i + 2 || h.status != -EINTR;
+        late += t > 0.5;
+        if (t > longest)
+            longest = t;
+        if (now() - hello > 0.5) {
+            hello = now();
+            (void)cmd_udp("QNOT1 HELLO racer 1");
+        }
+    }
+    errno = 0;
+    check(i == n && wrong == 0 && late == 0, "%d of %d reads with a CANCEL: "
+          "%d wrong, %d later than 0.5 s, longest %.3f s", i, n, wrong, late, longest);
+    return g_failed;
+}
+
 int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "";
@@ -575,6 +878,18 @@ int main(int argc, char **argv)
         return cmd_wait(argv[2], atoi(argv[3]));
     if (strcmp(cmd, "snowball") == 0 && argc == 3)
         cmd_snowball(argv[2]);
+    if (strcmp(cmd, "interrupt") == 0 && argc == 4)
+        return cmd_interrupt(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "flood") == 0 && argc == 5)
+        return cmd_flood(argv[2], atoi(argv[3]), atoi(argv[4]));
+    if (strcmp(cmd, "hammer") == 0 && argc == 5)
+        return cmd_hammer(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "race") == 0 && argc == 5)
+        return cmd_race(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "udp") == 0 && argc == 3)
+        return cmd_udp(argv[2]);
+    if (strcmp(cmd, "trickle") == 0 && argc == 4)
+        return cmd_trickle(argv[2], atoi(argv[3]));
     fprintf(stderr, "usage: qnot-check files <dir> <dir on another node>\n"
                     "       qnot-check notify <dir>\n"
                     "       qnot-check mixed <dir>...\n"
@@ -582,6 +897,12 @@ int main(int argc, char **argv)
                     "       qnot-check echo <dir> <id>\n"
                     "       qnot-check pingpong <dir> <id> <n>\n"
                     "       qnot-check wait <path> <seconds>\n"
-                    "       qnot-check snowball <id>\n");
+                    "       qnot-check snowball <id>\n"
+                    "       qnot-check interrupt <path> <n>\n"
+                    "       qnot-check flood <path> <n> <seconds>\n"
+                    "       qnot-check hammer <dir> <id> <seconds>\n"
+                    "       qnot-check race <address> <path> <n>\n"
+                    "       qnot-check udp <text>\n"
+                    "       qnot-check trickle <address> <seconds>\n");
     return 2;
 }

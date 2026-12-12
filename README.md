@@ -91,7 +91,9 @@ Files that were open on that node stay invalid after it returns.
 - One read or write transfers at most 1 MiB and then returns a short count. Other
   messages above 1 MiB fail with `EMSGSIZE`.
 - A node executes at most 64 remote requests at the same time and keeps at most
-  1024 files open for other nodes.
+  1024 files open for other nodes. Further requests wait: at most 256 requests
+  and 16 MiB for each client node. Requests beyond that fail with `EAGAIN`, and
+  `select()`, `poll()` and `ionotify()` with `ENOMEM`.
 
 ## Build
 
