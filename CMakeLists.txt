@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(qnot VERSION 0.2.0 LANGUAGES C)
+project(qnot VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -16,19 +16,47 @@ add_compile_definitions(_QNX_SOURCE)
 
 add_compile_options(-Wall -Wextra)
 
+# The text of the QNX utility "use". usage.h has the same text for the option -h.
+find_program(USEMSG usemsg REQUIRED)
+function(qnot_usage target name file)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${file})
+    add_custom_command(TARGET ${target} POST_BUILD VERBATIM
+        COMMAND ${USEMSG} -iVERSION=${PROJECT_VERSION} $<TARGET_FILE:${target}>
+            ${CMAKE_CURRENT_SOURCE_DIR}/${file})
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/${file})
+    file(READ ${file} text)
+    string(REPLACE "%C" "${name}" text "${text}")
+    string(REPLACE "\\" "\\\\" text "${text}")
+    string(REPLACE "\"" "\\\"" text "${text}")
+    string(REPLACE "\n" "\\n\"\n    \"" text "${text}")
+    set(dir ${CMAKE_CURRENT_BINARY_DIR}/usage/${target})
+    file(WRITE ${dir}/usage.h "static const char USAGE[] =\n    \"${text}\";\n")
+    target_include_directories(${target} PRIVATE ${dir})
+endfunction()
+
 # Transport module qnot-tcp.so: discovery over UDP multicast, messages over TCP.
 add_library(qnot-tcp MODULE src/transport/tcp/qnot_tcp.c)
 target_include_directories(qnot-tcp PRIVATE include)
 target_compile_options(qnot-tcp PRIVATE -fvisibility=hidden)
 set_target_properties(qnot-tcp PROPERTIES PREFIX "")
 target_link_libraries(qnot-tcp PRIVATE socket)
+qnot_usage(qnot-tcp qnot-tcp.so src/transport/tcp/qnot-tcp.use)
 
 # The daemon.
 add_executable(qnotd src/qnotd/qnotd.c src/qnotd/client.c
-    src/qnotd/server.c)
+    src/qnotd/server.c src/qnotd/run.c)
 target_include_directories(qnotd PRIVATE include)
 target_compile_definitions(qnotd PRIVATE QNOT_VERSION="${PROJECT_VERSION}")
+qnot_usage(qnotd qnotd src/qnotd/qnotd.use)
 install(TARGETS qnotd RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
+
+# Runs a command on another node.
+add_executable(qnot-on src/qnot-on/qnot_on.c)
+target_include_directories(qnot-on PRIVATE include)
+target_compile_definitions(qnot-on PRIVATE QNOT_VERSION="${PROJECT_VERSION}")
+qnot_usage(qnot-on qnot-on src/qnot-on/qnot-on.use)
+install(TARGETS qnot-on RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # Test resource manager.
 add_executable(qnot-testrm src/testrm/qnot_testrm.c)

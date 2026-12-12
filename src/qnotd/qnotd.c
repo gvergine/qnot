@@ -13,6 +13,7 @@
 #include "client.h"
 #include "proto.h"
 #include "server.h"
+#include "usage.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -38,9 +39,15 @@
 #define MAX_NODES      64
 #define DIRBUF_SIZE    4096
 
+/*
+ * A node that is lost keeps its slot, and with it its inode and device numbers,
+ * until another node needs the slot. So no pointer to a slot is kept without
+ * g_lock: see struct target.
+ */
 struct node {
-    bool          used;        /* slot holds a name (kept after a peer is lost) */
+    bool          used;        /* slot holds a name */
     bool          active;      /* listed under /net */
+    uint64_t      lost;        /* not active: the higher, the later it was lost */
     char          name[QNOT_NAME_MAX + 1];
     iofunc_attr_t attr;        /* /net/<name>, a directory */
 };
@@ -111,16 +118,19 @@ static void node_claim(struct node *n, const char *name)
     n->attr.inode = (ino_t)(n - g_nodes) + 2;
 }
 
-/* Mark a node active, reusing its slot if it was seen before. Slot 0 is
- * reserved for this node and claimed in main(). */
+/* Mark a node active: in the slot it had before, else in an unused one, else
+ * in that of the node which is lost for the longest time. Slot 0 is reserved
+ * for this node and claimed in main(). */
 static void node_up(const char *name)
 {
     pthread_mutex_lock(&g_lock);
     struct node *n = node_find(name, strlen(name));
     if (!n) {
-        for (int i = 1; i < MAX_NODES && !n; i++)
-            if (!g_nodes[i].used)
-                n = &g_nodes[i];
+        for (int i = 1; i < MAX_NODES; i++) {
+            struct node *s = &g_nodes[i];
+            if (!s->active && (!n || s->lost < n->lost))
+                n = s;                      /* never used: lost is 0 */
+        }
         if (!n) {
             pthread_mutex_unlock(&g_lock);
             logf_(0, "node table full, ignoring %s", name);
@@ -132,13 +142,15 @@ static void node_up(const char *name)
     pthread_mutex_unlock(&g_lock);
 }
 
-/* Slots are never freed: an open OCB may still point at the attr. */
 static void node_down(const char *name)
 {
     pthread_mutex_lock(&g_lock);
     struct node *n = node_find(name, strlen(name));
-    if (n && n != &g_nodes[0])
+    if (n && n != &g_nodes[0] && n->active) {
+        static uint64_t count;
         n->active = false;
+        n->lost = ++count;
+    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -182,11 +194,14 @@ static bool host_message(void *arg, const char *peer, const void *buf, size_t le
 /* Resource manager                                                    */
 /* ------------------------------------------------------------------ */
 
-/* What a path from a connect message, relative to /net, refers to. */
+/* What a path from a connect message, relative to /net, refers to. The node is
+ * a copy: its slot can get another node at any time. */
 struct target {
-    struct node *node;              /* NULL: /net itself */
-    bool         self;              /* node is this node */
-    const char  *path;              /* below the node; "" for the node itself */
+    unsigned      number;           /* slot; only valid with a name */
+    char          name[QNOT_NAME_MAX + 1];  /* "": /net itself */
+    iofunc_attr_t attr;             /* of /net/<name> */
+    bool          self;             /* it is this node */
+    const char   *path;             /* below the node; "" for the node itself */
 };
 
 static int resolve(const char *path, struct target *t)
@@ -203,11 +218,13 @@ static int resolve(const char *path, struct target *t)
     pthread_mutex_lock(&g_lock);
     struct node *n = node_find(path, len);
     if (n && n->active) {
-        t->node = n;
+        t->number = (unsigned)(n - g_nodes);
+        t->attr = n->attr;
         t->self = n == &g_nodes[0];
+        memcpy(t->name, n->name, sizeof t->name);
     }
     pthread_mutex_unlock(&g_lock);
-    if (!t->node)
+    if (!t->name[0])
         return ENOENT;
     if (slash)
         t->path = slash + 1;
@@ -231,22 +248,23 @@ static int redirect(resmgr_context_t *ctp, const struct _io_connect *c,
 static int net_open(resmgr_context_t *ctp, io_open_t *msg,
                     RESMGR_HANDLE_T *handle, void *extra)
 {
-    struct target t;
+    static struct target t;         /* single dispatch thread */
     int rc = resolve(msg->connect.path, &t);
 
     (void)handle;
     if (rc != EOK)
         return rc;
-    if (!t.node)                                    /* /net */
+    if (!t.name[0])                                 /* /net */
         return iofunc_open_default(ctp, msg, &g_net_attr, extra);
     /* stat() of /net/<node>: answered here, so that "ls -l /net" does not
-     * depend on every node. */
-    if (t.path[0] == '\0' && client_combined_type(ctp, msg) == _IO_STAT)
-        return iofunc_open_default(ctp, msg, &t.node->attr, extra);
+     * depend on every node. The file is closed again with this message, so t
+     * lives long enough. */
+    if (t.path[0] == '\0' && msg->connect.subtype == _IO_CONNECT_COMBINE_CLOSE &&
+        client_combined_type(ctp, msg) == _IO_STAT)
+        return iofunc_open_default(ctp, msg, &t.attr, extra);
     if (t.self)
         return redirect(ctp, &msg->connect, t.path);
-    return client_open(ctp, msg, t.node->name, (unsigned)(t.node - g_nodes),
-                       t.path, &t.node->attr);
+    return client_open(ctp, msg, t.name, t.number, t.path);
 }
 
 /* The calls that change or read a name. path2 is NULL if there is none. */
@@ -270,7 +288,7 @@ static int net_path_op(resmgr_context_t *ctp, io_open_t *msg, unsigned op,
     }
     if (t.self)
         return redirect(ctp, &msg->connect, t.path);
-    return client_path_op(ctp, msg, t.node->name, op,
+    return client_path_op(ctp, msg, t.name, op,
                           path ? path : t.path, path2 ? path2 : "");
 }
 
@@ -309,7 +327,7 @@ static int two_paths(resmgr_context_t *ctp, io_open_t *msg, unsigned op,
         rc = resolve(msg->connect.path, &to);
     if (rc != EOK)
         return rc;
-    if (from.node != to.node)
+    if (strcmp(from.name, to.name) != 0)
         return EXDEV;
     if (from.path[0] == '\0')
         return EBUSY;
@@ -434,23 +452,6 @@ static int on_stop_pulse(message_context_t *ctp, int code, unsigned flags,
     return 0;
 }
 
-static void usage(const char *prog)
-{
-    fprintf(stderr,
-        "usage: %s [-n name] [-t transport] [-o options] [-L dir]\n"
-        "          [-a announce_ms] [-l lost_ms] [-S node,node,...] [-v|-q] [-V]\n"
-        "  -n name       node name (default: hostname)\n"
-        "  -t transport  load <dir>/qnot-<transport>.so (default tcp);\n"
-        "                'none' runs without a transport\n"
-        "  -o options    transport options, e.g. if=vtnet0,group=239.255.42.1\n"
-        "  -L dir        directory of transport modules (default /lib/dll)\n"
-        "  -a ms         announcement interval (default 1000)\n"
-        "  -l ms         a peer not heard for this long is lost (default 3000)\n"
-        "  -S list       add fixed nodes to /net, for tests without a network\n"
-        "  -v / -q       more / less output\n"
-        "  -V            print the version\n", prog);
-}
-
 static const struct qnot_transport *load_transport(const char *dir, const char *name,
                                                    void **dl)
 {
@@ -495,7 +496,8 @@ int main(int argc, char **argv)
         case 'v': g_verbose++; break;
         case 'q': g_verbose--; break;
         case 'V': puts("qnotd " QNOT_VERSION); return 0;
-        default:  usage(argv[0]); return opt == 'h' ? 0 : 1;
+        case 'h': fputs(USAGE, stdout); return 0;
+        default:  fputs(USAGE, stderr); return 1;
         }
     }
     if (announce_ms == 0 || lost_ms <= announce_ms) {

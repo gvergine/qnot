@@ -30,6 +30,8 @@
  *   watch <path> <s>     opens a /dev/qnot-test and uses it for s seconds;
  *                        prints when the result changes. If it fails, also
  *                        opens it again
+ *   names <n>            announces n nodes one after the other and checks that
+ *                        each one appears in /net and disappears again
  *   udp <text>           sends an announcement to the group of qnot-tcp
  *   trickle <addr> <s>   connects to a qnot-tcp and sends a frame, one byte per
  *                        second, for s seconds or until it is disconnected
@@ -788,6 +790,36 @@ static int cmd_udp(const char *text)
     return 0;
 }
 
+static bool listed(const char *path, bool want)
+{
+    struct stat st;
+    for (int i = 0; i < 100; i++) {
+        if ((stat(path, &st) == 0) == want)
+            return true;
+        usleep(10000);
+    }
+    return false;
+}
+
+static int cmd_names(int count)
+{
+    int missing = 0, left = 0;
+
+    for (int i = 0; i < count; i++) {
+        char path[64], text[64];
+        snprintf(path, sizeof path, "/net/name%d", i);
+        snprintf(text, sizeof text, "QNOT1 HELLO name%d 1", i);
+        (void)cmd_udp(text);
+        missing += !listed(path, true);
+        snprintf(text, sizeof text, "QNOT1 BYE name%d 1", i);
+        (void)cmd_udp(text);
+        left += !listed(path, false);
+    }
+    check(missing == 0 && left == 0, "%d nodes, one after the other: %d not listed, "
+          "%d not removed", count, missing, left);
+    return g_failed;
+}
+
 static int cmd_trickle(const char *addr, int seconds)
 {
     /* The header of a HELLO frame of 100 bytes. */
@@ -961,6 +993,8 @@ int main(int argc, char **argv)
         return cmd_load(argv[2], atoi(argv[3]));
     if (strcmp(cmd, "watch") == 0 && argc == 4)
         return cmd_watch(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "names") == 0 && argc == 3)
+        return cmd_names(atoi(argv[2]));
     if (strcmp(cmd, "udp") == 0 && argc == 3)
         return cmd_udp(argv[2]);
     if (strcmp(cmd, "trickle") == 0 && argc == 4)
@@ -980,6 +1014,7 @@ int main(int argc, char **argv)
                     "       qnot-check equal <kind> <local> <remote>\n"
                     "       qnot-check load <path> <seconds>\n"
                     "       qnot-check watch <path> <seconds>\n"
+                    "       qnot-check names <n>\n"
                     "       qnot-check udp <text>\n"
                     "       qnot-check trickle <address> <seconds>\n");
     return 2;

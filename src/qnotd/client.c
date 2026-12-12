@@ -36,6 +36,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <sys/dcmd_chr.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #include <sys/stat.h>
@@ -110,6 +111,8 @@ static struct rocb    *g_ocbs;
 static uint32_t        g_next_id;       /* of the last request */
 
 static int g_coid = -1;                 /* to the dispatch channel */
+static iofunc_attr_t g_attr;            /* of every OCB: the resource manager
+                                         * library wants one */
 static int g_open_code;                 /* pulse: look at g_opened */
 
 static resmgr_io_funcs_t g_io_funcs;
@@ -330,7 +333,7 @@ static int connect_request(resmgr_context_t *ctp, io_open_t *msg,
 }
 
 int client_open(resmgr_context_t *ctp, io_open_t *msg, const char *peer,
-                unsigned number, const char *path, iofunc_attr_t *attr)
+                unsigned number, const char *path)
 {
     const struct _io_connect *c = &msg->connect;
     unsigned combined = client_combined_type(ctp, msg);
@@ -359,7 +362,7 @@ int client_open(resmgr_context_t *ctp, io_open_t *msg, const char *peer,
             pending_free(p);
             return ENOMEM;
         }
-        p->ocb->base.attr = attr;
+        p->ocb->base.attr = &g_attr;
         p->ocb->number = number;
         p->ocb->base.ioflag = (int32_t)c->ioflag;
         snprintf(p->ocb->peer, sizeof p->ocb->peer, "%s", peer);
@@ -733,7 +736,6 @@ static int forward(resmgr_context_t *ctp, RESMGR_OCB_T *base)
 FORWARD(read, io_read_t)
 FORWARD(write, io_write_t)
 FORWARD(stat, io_stat_t)
-FORWARD(devctl, io_devctl_t)
 FORWARD(lseek, io_lseek_t)
 FORWARD(chmod, io_chmod_t)
 FORWARD(chown, io_chown_t)
@@ -747,6 +749,24 @@ FORWARD(power, io_power_t)
 FORWARD(acl, io_acl_t)
 REFUSE(mmap, io_mmap_t)
 REFUSE(openfd, io_openfd_t)
+
+/*
+ * The session and the process group of a terminal are process ids of its own
+ * node. A shell on this node would set its own, and Ctrl-C would reach a wrong
+ * process. So for job control a remote device is not a terminal.
+ */
+static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
+{
+    switch (msg->i.dcmd) {
+    case DCMD_CHR_TCGETPGRP:
+    case DCMD_CHR_TCSETPGRP:
+    case DCMD_CHR_TCGETSID:
+    case DCMD_CHR_TCSETSID:
+        return ENOTTY;
+    default:
+        return forward(ctp, ocb);
+    }
+}
 
 /*
  * Locks of fcntl() and lockf() belong to a process. For the server on the peer
@@ -1027,6 +1047,7 @@ int client_start(dispatch_t *dpp, void (*log)(int level, const char *fmt, ...))
     /* A late reply to the qnotd that ran before this one must not match. */
     g_next_id = (uint32_t)time(NULL) << 16 ^ (uint32_t)ClockCycles();
 
+    iofunc_attr_init(&g_attr, S_IFREG | 0666, NULL, NULL);
     iofunc_func_init(0, NULL, _RESMGR_IO_NFUNCS, &g_io_funcs);
     g_io_funcs.read       = io_read;
     g_io_funcs.read64     = io_read;

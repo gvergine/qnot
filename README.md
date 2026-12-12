@@ -42,6 +42,7 @@ pass unchanged. This includes the data of a `devctl()`.
 | `include/qnot/transport.h` | Interface between `qnotd` and a transport module |
 | `src/transport/tcp/` | `qnot-tcp.so`; the first comment describes the network protocol |
 | `src/qnotd/` | `qnotd`; `proto.h` describes the requests between nodes |
+| `src/qnot-on/` | `qnot-on`, which runs a command on another node |
 | `src/testrm/` | `qnot-testrm`, a resource manager for tests |
 | `tests/` | Test programs for the nodes and test scripts for the host |
 
@@ -65,6 +66,8 @@ networks are not a goal of the project.
 - Signals. A signal interrupts a call that blocks on another node.
 - `dup()` and `fork()` with open files.
 
+- Programs on other nodes, see [below](#programs-on-other-nodes).
+
 A node appears in `/net` within about one second. It disappears after three
 seconds without contact. Calls that wait for a lost node fail with `EHOSTDOWN`.
 Files that were open on that node stay invalid after it returns.
@@ -81,12 +84,15 @@ path again.
   network.
 - Local servers see the credentials of `qnotd`, which runs as root. A check that a
   server makes for a single message does not see the uid of the program.
+- A network has at most 64 nodes at a time.
 - All nodes must have the same byte order and word size, and the same version of
   qnot.
 - An event of `select()`, `poll()` or `ionotify()` is only valid on the node of
   the program. The server on the other node cannot deliver it. The local `qnotd`
   therefore keeps the event, and the remote `qnotd` registers its own event with
   the server and reports when it fires. Each wakeup costs one network message.
+- A terminal on another node cannot be the controlling terminal of a program.
+  `tcgetpgrp()`, `tcsetpgrp()` and `tcgetsid()` fail with `ENOTTY`.
 - `mmap()` fails with `ENOSYS`. A node therefore cannot run a program from `/net`.
 - Locks of `fcntl()` and `lockf()` fail with `ENOLCK`. They belong to a process,
   and the server on the other node sees only `qnotd`. Locks of `flock()` work.
@@ -147,6 +153,32 @@ ls /net
 | `group=<address>` | `239.255.42.1` | Multicast group |
 | `port=<n>` | 7790 | UDP port for announcements |
 | `tport=<n>` | 7791 | TCP port for messages, equal on all nodes |
+
+`use qnotd`, `use qnot-tcp.so` and `use qnot-on` print these options on the target.
+
+### Programs on other nodes
+
+`qnot-on` runs a command on another node, as `on -f` did in QNX 7.1:
+
+```sh
+qnot-on node2 pidin
+qnot-on node2 cat /etc/hosts | grep node1
+qnot-on -d /tmp node2 ksh
+```
+
+- The command is a program of the other node. The variable `PATH` gives the
+  directories to search there.
+- It gets the arguments, the environment, the uid and the gid of `qnot-on`. It
+  starts in the directory with the same path, or in the directory of the option
+  `-d`. The directory must exist on the other node.
+- It uses the standard input, output and error of `qnot-on`. These can be files,
+  pipes or a terminal.
+- `qnot-on` passes signals on, so Ctrl-C ends the command. It returns the exit
+  status of the command.
+- The command gets `SIGHUP` if `qnot-on` is killed or its node is lost. If the
+  other node is lost, `qnot-on` returns 255.
+- The command has no controlling terminal. A shell on the other node therefore
+  works without job control.
 
 ## Tests
 

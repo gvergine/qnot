@@ -37,7 +37,7 @@
     # These env variables get inherited by all programs which follow
     SYSNAME=nto
     TERM=qansi
-    PATH=/proc/boot:/usr/sbin
+    PATH=/proc/boot:/bin:/usr/bin:/usr/sbin
     LD_LIBRARY_PATH=/proc/boot:/usr/lib:/lib/dll
     # PL011 UART0 on 'virt': base 0x9000000, SPI 1 (IRQ 33). -F: no HW flow control
     devc-serpl011 -e -F 0x9000000,33 &
@@ -102,12 +102,24 @@ libz.so
 /lib/dll/qcrypto-openssl-3.so=qcrypto-openssl-3.so
 
 # tools
+df
+getconf
+hogs
+kill
 ksh
 mount
+od
+on
 pidin
 shutdown
+slay
+stty
+sync
+top
 toybox
 umount
+uptime
+use
 waitfor
 
 # networking tools
@@ -153,28 +165,45 @@ openssl-3 tags=*
 # links
 [type=link] /bin/sh=/proc/boot/ksh
 [type=link] /tmp=/dev/shmem
+[type=link] basename=toybox
 [type=link] cat=toybox
 [type=link] chmod=toybox
 [type=link] cksum=toybox
 [type=link] cp=toybox
 [type=link] dd=toybox
+[type=link] diff=toybox
+[type=link] dirname=toybox
 [type=link] echo=toybox
-[type=link] grep=toybox 
-[type=link] ln=toybox
+[type=link] expr=toybox
+[type=link] false=toybox
+[type=link] find=toybox
+[type=link] grep=toybox
 [type=link] head=toybox
+[type=link] hexdump=toybox
+[type=link] ln=toybox
 [type=link] ls=toybox
 [type=link] mkdir=toybox
 [type=link] mkfifo=toybox
 [type=link] mv=toybox
+[type=link] printf=toybox
+[type=link] readlink=toybox
 [type=link] rm=toybox
 [type=link] sleep=toybox
+[type=link] sort=toybox
+[type=link] stat=toybox
 [type=link] tail=toybox
+[type=link] touch=toybox
 [type=link] tr=toybox
+[type=link] true=toybox
 [type=link] uname=toybox
+[type=link] uniq=toybox
+[type=link] which=toybox
+[type=link] xargs=toybox
 
 # qnot (started above, after the network)
 [perms=0755] /usr/sbin/qnotd=qnotd
 /lib/dll/qnot-tcp.so=qnot-tcp.so
+[perms=0755] /usr/bin/qnot-on=qnot-on
 # test resource manager, not started: qnot-testrm &
 [perms=0755] /usr/sbin/qnot-testrm=qnot-testrm
 # demo

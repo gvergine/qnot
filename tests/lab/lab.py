@@ -318,6 +318,152 @@ def test_instance():
           + " ".join(events(late)))
 
 
+def test_on():
+    """qnot-on runs programs on another node."""
+    nodes = boot([1, 2, 3])
+    one, two = nodes[1], nodes[2]
+    two.sh("mkdir -p /lab/d; echo two > /lab/d/f; qnot-check echo /lab/t 1 & :")
+    one.sh("head -c 10000000 /dev/random > /lab/big")
+
+    def expect(command, output, status=0):
+        out, rc = one.sh(command, 30)
+        check((out, rc) == (output, status), f"{command}: {out!r}, status {rc}")
+
+    def running(name):
+        return len(re.findall(rf"\d+ .*\b{name}\b",
+                              two.sh(f"pidin -p {name} -F '%a %n' 2>/dev/null")[0]))
+
+    def gone(name, seconds=5):
+        end = time.time() + seconds
+        while running(name) and time.time() < end:
+            time.sleep(0.2)
+        return running(name) == 0
+
+    expect("qnot-on node2 hostname", "node2")
+    expect("qnot-on node1 hostname", "node1")
+    check("qnotd -o" in one.sh("qnot-on node2 pidin ar")[0], "qnot-on node2 pidin ar")
+    for program in ("qnot-on", "qnotd", "/lib/dll/qnot-tcp.so"):
+        name = program.split("/")[-1]
+        check(one.sh(f"use {program} | cat")[0].startswith(name + " - "), f"use {program}")
+    expect("qnot-on node2 sh -c 'exit 7'", "", 7)
+    expect("qnot-on node2 sh -c 'kill -9 $$'", "", 137)
+    expect("qnot-on node2 nothere", "qnot-on: nothere: No such file or directory", 127)
+    expect("qnot-on node2 /etc/hosts", "qnot-on: /etc/hosts: Permission denied", 126)
+    expect("qnot-on node9 ls", "qnot-on: node9: no such node", 255)
+    expect("qnot-on -d /lab/d node2 cat f", "two")
+    expect("qnot-on -d /lab/none node2 ls",
+           "qnot-on: /lab/none: No such file or directory", 255)
+    expect("V='a b' qnot-on node2 sh -c 'echo \"$V\" \"$1\"' x 'c  d'", "a b c  d")
+    expect("qnot-on node2 sh -c 'echo out; echo err >&2' 2>/dev/null", "out")
+    expect("echo text | qnot-on node2 cat | tr a-z A-Z", "TEXT")
+    expect("qnot-on node2 cat < /lab/big | cksum; echo",
+           one.sh("cksum < /lab/big")[0])
+    expect("qnot-on node2 sh -c 'cat > /dev/null; echo end' < /dev/null", "end")
+    two.sh("chmod 755 /lab/d; echo > /lab/d/root; chmod 644 /lab/d/root")
+    expect("on -u 100:200 qnot-on -d / node2 sh -c 'echo > /lab/d/root' 2>/dev/null",
+           "", 1)
+    out = one.sh("on -u 100:200 qnot-on -d / node2 sh -c 'pidin -p $$ users'")[0]
+    check(re.search(r"sh +100 +200 +100 +200", out), "a program has the user and "
+          "group of qnot-on")
+    expect("qnot-on node2 sh -c 'while :; do echo y; done' | head -n 2", "y\ny")
+    check(gone("ksh") or running("ksh") == 1, "a program without a reader ends")
+    out = one.sh("qnot-on node2 sh -c 'pidin -p $$ fds'")[0]
+    open_files = re.findall(r"^\s+(\d+)\s+\d+ [r-][w-]", out, re.M)
+    check(open_files == ["0", "1", "2"],
+          f"a program has only the files {' '.join(open_files)}")
+
+    # The terminal: typed text, Ctrl-C, a shell.
+    def typed(command, *keys):
+        start = len(one.text)
+        one.send(command + "\r")
+        for key in keys:
+            time.sleep(1.5)
+            one.send(key)
+        time.sleep(1.5)
+        status = one.sh("echo status $?")[0]
+        return one.text[start:], status
+
+    text, status = typed("qnot-on node2 sleep 100", "\x03")
+    check(status == "status 130" and gone("sleep"), f"Ctrl-C ends it: {status}")
+    text, status = typed("qnot-on node2 sh", "hostname\r", "exit 3\r")
+    check("\nnode2\n" in text and status == "status 3", f"a shell: {status}")
+    text, status = typed("qnot-on node2 tr a-z A-Z", "typed\r", "\x04")
+    check("\nTYPED\n" in text and status == "status 0", f"typed text: {status}")
+    one.sh(f"kill {one.qnotd()[0]}")
+    time.sleep(1)
+    one.sh("qnotd -o if=vtnet0 & :")
+    time.sleep(3)
+    text, status = typed("qnot-on node2 tr a-z A-Z", "typed\r", "\x04")
+    check("\nTYPED\n" in text and status == "status 0",
+          f"typed text, with a qnotd of the same terminal: {status}")
+
+    # Many programs do not use up the threads.
+    before = two.qnotd()
+    for _ in range(80):
+        one.sh("qnot-on node2 sleep 300 & :")
+    time.sleep(3)
+    check(running("sleep") == 80, f"{running('sleep')} of 80 programs run")
+    check(two.qnotd()[1] < 40, f"qnotd has {two.qnotd()[1]} threads")
+    run_check(one, "pingpong /net/node2/lab/t 1 500", "meanwhile:")
+    one.sh("slay -f -s KILL qnot-on")
+    check(gone("sleep", 10), "programs end when qnot-on is killed")
+    time.sleep(1)
+    after = two.qnotd()
+    check(after[0] == before[0] and after[2] <= before[2],
+          f"descriptors of qnotd: {before[2]} before, {after[2]} after")
+
+    one.sh("qnot-on node2 sleep 300 & :")
+    start = len(one.text)
+    one.send("qnot-on node3 sleep 300; echo lost $?\r")
+    time.sleep(1)
+    nodes[3].kill()
+    match = one.wait(r"^lost (\d+)$", 10, start)
+    check(match and match.group(1) == "255", "qnot-on fails when the node is lost: "
+          + " ".join(re.findall(r"qnot-on: .*", one.text[start:])))
+    check(running("sleep") == 1, "the program on node2 still runs")
+    one.kill()
+    check(gone("sleep", 10), "a program ends when the node of qnot-on is lost")
+
+
+def test_names():
+    """200 nodes come and go, more than the tables hold at a time."""
+    nodes = boot([1, 2, 3])
+    nodes[2].sh("qnot-check echo /lab/t 1 & :")
+    nodes[3].sh("echo hello > /lab/t/hello")
+    # An open file of a node that is lost, and whose slot is used again.
+    nodes[1].sh("(while [ ! -e /lab/go ]; do sleep 1; done; cat; echo old file $?)"
+                " < /net/node3/lab/t/hello & :")
+    time.sleep(1)
+    nodes[3].kill()
+    time.sleep(LOST + 2)
+    check(nodes[1].nodes() == names([1, 2]), "node1 lost node3")
+    number = nodes[1].sh("ls -di /net/node2")[0].split()[0]
+    begin = time.time()
+    run_check(nodes[1], "names 200", "node1:", 300)
+    for i in (1, 2):
+        up = len({line for when, line in nodes[i].log
+                  if when >= begin and "peer up: name" in line})
+        check(up == 200 and not nodes[i].logged("table full", begin),
+              f"node{i} noticed {up} of 200 nodes")
+    check(nodes[1].sh("ls -di /net/node2")[0].split()[0] == number,
+          "node2 kept its inode number")
+    run_check(nodes[1], "pingpong /net/node2/lab/t 1 500", "node2:")
+    nodes[3].start()
+    nodes[3].sh("echo hello > /lab/t/hello")        # the disk may have lost it
+    time.sleep(3)
+    for i in (1, 2):
+        check(nodes[i].nodes() == names([1, 2, 3]), f"node{i} lists node3 again")
+    out, _ = nodes[1].sh("cat /net/node3/lab/t/hello")
+    check(out == "hello", f"node1 reads a file of node3: {out}")
+    start = len(nodes[1].text)
+    nodes[1].sh("echo > /lab/go")
+    match = nodes[1].wait(r"old file (\d+)$", 10, start)
+    out = nodes[1].text[start:]
+    check(match and match.group(1) != "0" and "Host is down" in out,
+          "the file that was open before is invalid: "
+          + " ".join(re.findall(r"cat: .*", out)))
+
+
 def test_slow():
     """A peer that sends a frame very slowly does not delay the others."""
     nodes = boot([1, 2, 3])

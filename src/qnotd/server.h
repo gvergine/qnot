@@ -8,6 +8,7 @@
 #include <qnot/transport.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 /* Start the worker threads. Returns 0 or an errno value. */
 int  server_start(void (*log)(int level, const char *fmt, ...));
@@ -28,5 +29,10 @@ void server_peer_down(const char *peer);
 /* Take no more requests, interrupt the running ones, and let go of the
  * transport. */
 void server_stop(void);
+
+/* 0, or an errno value if this user may not execute the file, or not enter the
+ * directory. */
+int  server_check_program(const char *path, uid_t uid, gid_t gid);
+int  server_check_dir(const char *path, uid_t uid, gid_t gid);
 
 #endif /* QNOTD_SERVER_H */

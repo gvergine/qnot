@@ -25,7 +25,7 @@ void client_set_transport(const struct qnot_transport *t, void *ctx);
  * when the client is answered later. number identifies the peer in st_dev and
  * is not 0. */
 int  client_open(resmgr_context_t *ctp, io_open_t *msg, const char *peer,
-                 unsigned number, const char *path, iofunc_attr_t *attr);
+                 unsigned number, const char *path);
 int  client_path_op(resmgr_context_t *ctp, io_open_t *msg, const char *peer,
                     unsigned op, const char *path, const char *path2);
 

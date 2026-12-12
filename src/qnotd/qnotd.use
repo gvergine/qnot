@@ -1,0 +1,27 @@
+%C - access the files, devices and programs of other nodes through /net
+
+%C [-n name] [-t transport] [-o options] [-L dir] [-a ms] [-l ms]
+      [-S node,node,...] [-v | -q]
+%C -h | -V
+
+Options:
+ -n name       Name of this node (default: hostname).
+ -t transport  Load <dir>/qnot-<transport>.so (default: tcp). "none" runs
+               without a transport.
+ -o options    Options of the transport, with commas between them. See
+               "use qnot-tcp.so".
+ -L dir        Directory of the transport modules (default: /lib/dll).
+ -a ms         Interval between announcements (default: 1000).
+ -l ms         Time without contact after which a node is lost
+               (default: 3000).
+ -S list       Add fixed nodes to /net, for tests without a network.
+ -v, -q        More, less output.
+ -h            Print this text.
+ -V            Print the version.
+
+qnotd must run as root. It has no authentication and no encryption: use it
+only on a trusted network.
+
+Examples:
+ qnotd -o if=vtnet0 &
+ ls /net

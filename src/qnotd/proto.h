@@ -63,12 +63,30 @@
  * RENAME and LINK need both names on the same node: across nodes the client
  * answers EXDEV itself, as for two filesystems.
  *
+ * Programs: qnot-on starts a program on another node with these devctl() commands,
+ * on a file descriptor of /net/<node>. They travel as IO. The directory that is
+ * open there stands for the program: when it is closed, the program gets
+ * SIGHUP.
+ *
+ *   RUN     struct qnot_run, then directory, arguments and environment as
+ *           NUL-terminated strings. Reply: struct qnot_run_reply.
+ *   SIGNAL  int32_t: a signal for the process group of the program
+ *   WAIT    Reply: int32_t, the status as from waitpid(). It is sent when the
+ *           program ends. Until then no thread waits, and a CANCEL is answered
+ *           with -EINTR.
+ *
+ * For the standard input, output and error, qnot-on registers its own
+ * descriptors with dupfd_register() for the qnotd of its node. The new program
+ * opens each one as /net/<node of qnot-on>/QNOT_FD_PATH<handle>, with the
+ * handle in hexadecimal.
+ *
  * req_id is chosen by the client and copied into the reply, so that several
  * requests to the same peer can be outstanding at once.
  */
 #ifndef QNOT_PROTO_H
 #define QNOT_PROTO_H
 
+#include <devctl.h>
 #include <stdint.h>
 
 #define QNOT_CONNECT    1u
@@ -108,5 +126,27 @@ struct qnot_connect {
     /* followed by path and path2, each NUL-terminated, then the combined
      * message, if any */
 };
+
+/* No file has such a name. */
+#define QNOT_FD_PATH     "\001fd/"
+
+struct qnot_run {
+    uint64_t fds[3];               /* dupfd_handle_t, or 0 for /dev/null */
+    uint32_t argc;
+    uint32_t envc;
+};
+
+struct qnot_run_reply {
+    int32_t  pid;
+    int32_t  error;                /* errno value, or 0 */
+    uint32_t what;                 /* went wrong: QNOT_RUN_* */
+};
+
+#define QNOT_RUN_PROGRAM 0u
+#define QNOT_RUN_DIR     1u
+
+#define QNOT_DCMD_RUN    __DIOTF(_DCMD_MISC, 0x51, struct qnot_run)
+#define QNOT_DCMD_SIGNAL __DIOT(_DCMD_MISC, 0x52, int32_t)
+#define QNOT_DCMD_WAIT   __DIOF(_DCMD_MISC, 0x53, int32_t)
 
 #endif /* QNOT_PROTO_H */

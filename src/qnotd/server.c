@@ -30,6 +30,7 @@
 #include "server.h"
 #include "notify.h"
 #include "proto.h"
+#include "run.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -47,6 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/dupfd.h>
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 
@@ -89,6 +91,7 @@ struct handle {
 
     /* A directory, see dir_message(). */
     char           *dirpath;        /* NULL: not a directory */
+    struct child   *child;          /* program of qnot-on, see run.h */
     pthread_mutex_t dlock;          /* protects the rest */
     DIR            *dir;            /* opened by the first read */
     struct dirent  *dnext;          /* read, but did not fit in a reply */
@@ -104,6 +107,7 @@ struct job {
     unsigned       *slot;           /* while running: what counts it, or NULL */
     bool            cancelled;
     bool            replying;       /* too late to interrupt it */
+    bool            later;          /* run.c sends the reply */
     pthread_t       thread;         /* valid while running */
 };
 
@@ -335,6 +339,20 @@ static int check_open(const char *path, unsigned want, int oflag, bool nofollow,
     return (perm_bits(&st, uid, gid) & want) == want ? 0 : EACCES;
 }
 
+int server_check_program(const char *path, uid_t uid, gid_t gid)
+{
+    bool exists, isdir = false;
+    int rc = check_open(path, 1, 0, false, uid, gid, &exists, &isdir);
+    return rc ? rc : isdir ? EACCES : 0;
+}
+
+int server_check_dir(const char *path, uid_t uid, gid_t gid)
+{
+    bool exists, isdir = false;
+    int rc = check_open(path, 1, 0, false, uid, gid, &exists, &isdir);
+    return rc ? rc : isdir ? 0 : ENOTDIR;
+}
+
 /*
  * The local server sees qnotd's credentials, not the client's, so what it
  * would check per message is checked here: changing mode, owner or times
@@ -467,6 +485,7 @@ static void handle_put(struct handle *h, bool closing)
 {
     int fd = -1;
     DIR *dir = NULL;
+    struct child *child = NULL;
 
     pthread_mutex_lock(&g_hlock);
     h->refs--;
@@ -474,6 +493,7 @@ static void handle_put(struct handle *h, bool closing)
     if (h->closing && h->refs == 0) {
         fd = h->fd;
         dir = h->dir;
+        child = h->child;
         if (h->dirpath)
             pthread_mutex_destroy(&h->dlock);
         pthread_mutex_destroy(&h->nlock);
@@ -481,6 +501,7 @@ static void handle_put(struct handle *h, bool closing)
         h->used = false;
     }
     pthread_mutex_unlock(&g_hlock);
+    run_closed(child);
     if (fd >= 0)
         close_file(fd, dir);
 }
@@ -677,6 +698,37 @@ static int32_t c_open(struct job *j, const struct qnot_connect *c,
     return st;
 }
 
+/* An open file of a qnot-on on this node, for the program that it runs on the peer.
+ * name: what follows QNOT_FD_PATH. */
+static int32_t c_open_dup(struct job *j, const struct qnot_connect *c,
+                          const char *name, uint32_t *handle)
+{
+    unsigned long long dup;
+
+    if (sscanf(name, "%llx", &dup) != 1)
+        return -ENOENT;
+    /* The client library resolves the path first. The handle is valid once. */
+    if (c->flags & QNOT_CF_ONCE)
+        return 0;
+    int fd = dupfd((dupfd_handle_t)dup, _NTO_COF_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    int rc = handle_new(j->peer, fd, (uid_t)c->uid, (gid_t)c->gid, NULL,
+                        handle);
+    if (rc) {
+        close_file(fd, NULL);
+        return -rc;
+    }
+    if (job_cancelled(j)) {             /* as in c_open() */
+        struct handle *h = handle_get(j->peer, *handle);
+        if (h)
+            handle_put(h, true);
+        *handle = 0;
+        return -EINTR;
+    }
+    return 0;
+}
+
 static int c_mknod(const struct qnot_connect *c, const char *path)
 {
     mode_t mode = (mode_t)c->mode;
@@ -732,7 +784,10 @@ static void do_connect(struct job *j, const unsigned char *body, size_t len)
     if (rc == 0) {
         switch (c.op) {
         case QNOT_C_OPEN:
-            status = c_open(j, &c, path, msg, mlen, &handle, &reply, &dlen);
+            if (strncmp(rel, QNOT_FD_PATH, sizeof QNOT_FD_PATH - 1) == 0)
+                status = c_open_dup(j, &c, rel + sizeof QNOT_FD_PATH - 1, &handle);
+            else
+                status = c_open(j, &c, path, msg, mlen, &handle, &reply, &dlen);
             if (status < 0)
                 rc = -status;
             data = reply;
@@ -1013,7 +1068,17 @@ static void do_io(struct job *j, const unsigned char *body, size_t len)
         handle_put(h, false);
         return;
     }
+    struct run_request q = { .peer = j->peer, .h = &j->h, .body = body, .len = len };
     if (h) {
+        q.uid = h->uid;
+        q.gid = h->gid;
+    }
+    if (h && h->dirpath && run_message(&q, &h->child, &status, &reply, &rlen,
+                                       &j->later)) {
+        handle_put(h, false);
+        if (j->later)
+            return;
+    } else if (h) {
         if (!dir_message(j, h, body, len, &status, &reply, &rlen))
             status = send_raw(j, h->fd, h->uid, h->gid, body, len, &reply, &rlen);
         handle_put(h, false);
@@ -1100,6 +1165,8 @@ static struct job *job_next(void)
     return j;
 }
 
+static bool answer(const char *peer, const struct qnot_hdr *req, int err);
+
 static void *worker(void *arg)
 {
     (void)arg;
@@ -1129,6 +1196,8 @@ static void *worker(void *arg)
         /* After this no CANCEL finds the job or this thread any more. */
         pthread_mutex_lock(&g_jlock);
         TAILQ_REMOVE(&g_running, j, link);
+        if (j->later && j->cancelled)   /* since then cancel() answers */
+            (void)answer(j->peer, &j->h, EINTR);
         if (j->slot)
             --*j->slot;
         job_free(j);
@@ -1423,6 +1492,7 @@ void server_stop(void)
 {
     struct timespec from, t;
 
+    run_stop();
     clock_gettime(CLOCK_MONOTONIC, &from);
     pthread_mutex_lock(&g_jlock);
     g_stopping = true;
@@ -1469,7 +1539,7 @@ int server_start(void (*log)(int level, const char *fmt, ...))
     pthread_cond_init(&g_ccond, &attr);
     pthread_cond_init(&g_dcond, &attr);
     pthread_condattr_destroy(&attr);
-    if ((rc = notifier_start()) != 0 || (rc = thread_new(interrupter)) != 0 ||
+    if ((rc = run_init(log, send_msg)) != 0 || (rc = notifier_start()) != 0 || (rc = thread_new(interrupter)) != 0 ||
         (rc = thread_new(answerer)) != 0)
         return rc;
     pthread_mutex_lock(&g_jlock);

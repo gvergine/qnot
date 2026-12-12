@@ -76,7 +76,9 @@
  * the peer end its session too. Otherwise one node could wait for a reply that
  * the other one has dropped.
  *
- * Slots are never freed, so a pointer to a peer stays valid. The fields above
+ * A peer that is down keeps its slot until another one needs it, see
+ * peer_evict(). session is never reset: a thread that kept a pointer to the
+ * slot compares it, and so finds that its session is over. The fields above
  * send_lock are protected by tcp_ctx.lock. A sender holds send_lock; out_fd and
  * out_session change only with tcp_ctx.lock held as well.
  */
@@ -91,6 +93,7 @@ struct peer {
     struct in_addr  in;
     uint64_t        last_ms;
     uint32_t        session;          /* counts the sessions */
+    unsigned        senders;          /* threads in tcp_send() */
     pthread_mutex_t send_lock;
     int             out_fd;           /* -1 when not connected */
     uint32_t        out_session;      /* the session out_fd belongs to */
@@ -212,7 +215,30 @@ static void announce(struct tcp_ctx *c, const char *verb)
         c->host.log(c->host.arg, 2, "qnot-tcp: announce: %s", strerror(errno));
 }
 
-/* Caller holds c->lock. */
+/* The slot of the peer that is down for the longest time and that no thread
+ * uses, emptied, or NULL. Caller holds c->lock. */
+static struct peer *peer_evict(struct tcp_ctx *c)
+{
+    struct peer *old = NULL;
+
+    for (int i = 0; i < MAX_PEERS; i++) {
+        struct peer *p = &c->peers[i];
+        bool busy = p->up || p->senders > 0;
+        for (int k = 0; k < MAX_CONNS && !busy; k++)
+            busy = c->conns[k].used && c->conns[k].peer == p;
+        if (!busy && (!old || p->last_ms < old->last_ms))
+            old = p;
+    }
+    if (!old)
+        return NULL;
+    if (old->out_fd >= 0)
+        close(old->out_fd);
+    old->out_fd = -1;
+    old->instance[0] = old->ended[0] = '\0';
+    return old;
+}
+
+/* Caller holds c->lock, and event_lock to create. */
 static struct peer *peer_find(struct tcp_ctx *c, const char *name, bool create)
 {
     struct peer *freeslot = NULL;
@@ -223,7 +249,7 @@ static struct peer *peer_find(struct tcp_ctx *c, const char *name, bool create)
         if (!p->used && !freeslot)
             freeslot = p;
     }
-    if (!create || !freeslot)
+    if (!create || (!freeslot && (freeslot = peer_evict(c)) == NULL))
         return NULL;
     /* send_lock and out_fd were set up in tcp_start() for every slot. */
     freeslot->used = true;
@@ -500,13 +526,14 @@ static int read_full(int fd, void *buf, size_t len, uint64_t deadline)
     return 0;
 }
 
-static void set_nosigpipe(int fd)
+/* qnotd starts programs, which must not inherit this; nor does anyone want
+ * SIGPIPE from it. */
+static void set_socket_flags(int fd)
 {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#else
-    (void)fd;
 #endif
 }
 
@@ -517,7 +544,7 @@ static int connect_peer(struct in_addr addr, uint16_t port)
     int fd = socket(AF_INET, SOCK_STREAM, 0), rc = 0, one = 1;
     if (fd < 0)
         return -errno;
-    set_nosigpipe(fd);
+    set_socket_flags(fd);
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
@@ -680,7 +707,7 @@ static void accept_one(struct tcp_ctx *c)
         return;
     struct timeval tv = { .tv_sec = RECV_TIMEOUT };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    set_nosigpipe(fd);
+    set_socket_flags(fd);
 
     pthread_mutex_lock(&c->lock);
     for (int i = 0; i < MAX_CONNS && !k; i++)
@@ -779,6 +806,7 @@ static int open_listener(struct tcp_ctx *c, unsigned long tport)
     c->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (c->listen_fd < 0)
         return errno;
+    set_socket_flags(c->listen_fd);
     setsockopt(c->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(c->listen_fd, (struct sockaddr *)&sa, sizeof sa) != 0 ||
         listen(c->listen_fd, 16) != 0)
@@ -873,12 +901,15 @@ static int tcp_start(const struct qnot_host *host, const char *opts, void **ctxp
         rc = errno;
         goto fail;
     }
+    set_socket_flags(c->wake[0]);
+    set_socket_flags(c->wake[1]);
 
     c->sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (c->sock < 0) {
         rc = errno;
         goto fail;
     }
+    set_socket_flags(c->sock);
 
     struct sockaddr_in bind_addr = {
         .sin_family = AF_INET,
@@ -955,6 +986,8 @@ static int tcp_send(void *ctx, const char *peer, const struct iovec *iov, int pa
     struct peer *p = peer ? peer_find(c, peer, false) : NULL;
     bool up = p && p->up;
     uint32_t session = up ? p->session : 0;
+    if (up)
+        p->senders++;
     pthread_mutex_unlock(&c->lock);
     if (!up)
         return ENOTCONN;
@@ -988,6 +1021,9 @@ static int tcp_send(void *ctx, const char *peer, const struct iovec *iov, int pa
     if (rc || !current)
         set_out_fd(c, p, -1, 0);
     pthread_mutex_unlock(&p->send_lock);
+    pthread_mutex_lock(&c->lock);
+    p->senders--;
+    pthread_mutex_unlock(&c->lock);
     if (!current)
         return ENOTCONN;
     if (rc) {

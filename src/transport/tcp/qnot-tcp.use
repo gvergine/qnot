@@ -1,0 +1,13 @@
+%C - transport module of qnotd: UDP multicast for discovery, TCP for messages
+
+qnotd -t tcp -o option[,option...]
+
+Options:
+ if=name        Network interface (default: the first one with an IPv4
+                address, except loopback).
+ group=address  Multicast group for announcements (default: 239.255.42.1).
+ port=n         UDP port for announcements (default: 7790).
+ tport=n        TCP port for messages, equal on all nodes (default: 7791).
+
+Example:
+ qnotd -t tcp -o if=vtnet0,port=7800
