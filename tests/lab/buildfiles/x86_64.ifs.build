@@ -156,11 +156,27 @@ slogger2
 openssl-3 tags=*
 }
 
+# names of the lab nodes
+[perms=0644] /etc/hosts = {
+127.0.0.1 localhost
+10.0.0.1 node1
+10.0.0.2 node2
+10.0.0.3 node3
+10.0.0.4 node4
+10.0.0.5 node5
+10.0.0.6 node6
+10.0.0.7 node7
+10.0.0.8 node8
+10.0.0.9 node9
+}
+
 # links
 [type=link] /bin/sh=/proc/boot/ksh
 [type=link] /tmp=/dev/shmem
 [type=link] cat=toybox
 [type=link] chmod=toybox
+[type=link] cksum=toybox
+[type=link] cp=toybox
 [type=link] dd=toybox
 [type=link] echo=toybox
 [type=link] grep=toybox 
@@ -168,9 +184,12 @@ openssl-3 tags=*
 [type=link] head=toybox
 [type=link] ls=toybox
 [type=link] mkdir=toybox
+[type=link] mkfifo=toybox
+[type=link] mv=toybox
 [type=link] rm=toybox
 [type=link] sleep=toybox
 [type=link] tail=toybox
+[type=link] tr=toybox
 [type=link] uname=toybox
 
 # qnot (started above, after the network)

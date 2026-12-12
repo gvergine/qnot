@@ -157,6 +157,10 @@ name `node1` and the address 10.0.0.1. Start each node in its own terminal.
 tests/lab/run_x86.sh 1 install/x86_64.ifs
 ```
 
+`/tmp` in this image holds only plain files. Directories, links and FIFOs need a
+disk. The script takes a QNX6 disk image as an optional third argument, and the
+image mounts it read-only on `/config`.
+
 `qnot-testrm` provides the device `/dev/qnot-test`. The command
 `qnot-testrm -c /net/node2/dev/qnot-test` checks this device on node2.
 
