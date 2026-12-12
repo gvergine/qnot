@@ -24,6 +24,12 @@
  *   race <addr> <path> <n>  speaks the protocol of qnotd, which must not run on
  *                        this node: n reads of path on another node, each with
  *                        a CANCEL right behind it
+ *   equal <kind> <local> <remote>  the same calls on a path of this node and on
+ *                        one of another node, see qnot_equal.c
+ *   load <path> <s>      devctl() on a /dev/qnot-test for s seconds
+ *   watch <path> <s>     opens a /dev/qnot-test and uses it for s seconds;
+ *                        prints when the result changes. If it fails, also
+ *                        opens it again
  *   udp <text>           sends an announcement to the group of qnot-tcp
  *   trickle <addr> <s>   connects to a qnot-tcp and sends a frame, one byte per
  *                        second, for s seconds or until it is disconnected
@@ -57,6 +63,8 @@
 #include <sys/wait.h>
 
 #include "qnotd/proto.h"
+#include "qnot_equal.h"
+#include "testrm/qnot_testrm.h"
 
 static int g_failed;
 
@@ -696,6 +704,67 @@ static int cmd_hammer(const char *dir, const char *id, int seconds)
     return g_failed;
 }
 
+static int cmd_load(const char *path, int seconds)
+{
+    static struct test_block b;
+    int fd = open(path, O_RDWR), n = 0, bad = 0, sum, info;
+    double end = now() + seconds, longest = 0;
+
+    if (fd < 0)
+        return !check(false, "open %s", path);
+    for (; now() < end; n++) {
+        double t = now();
+        uint8_t want[TEST_BLOCK];
+        sum = 0;
+        b.seq = (uint32_t)n;
+        for (int i = 0; i < TEST_BLOCK; i++) {
+            b.data[i] = (uint8_t)(i * 3 + n + getpid());
+            sum += b.data[i];
+            want[TEST_BLOCK - 1 - i] = (uint8_t)~b.data[i];
+        }
+        bad += devctl(fd, (int)DCMD_QNOT_TEST, &b, sizeof b, &info) != EOK ||
+               info != sum || b.seq != (uint32_t)n + 1 ||
+               memcmp(want, b.data, sizeof want) != 0;
+        t = now() - t;
+        if (t > longest)
+            longest = t;
+    }
+    check(n > 0 && bad == 0, "%d devctl() calls on a shared device: %d wrong, "
+          "longest %.3f s", n, bad, longest);
+    return g_failed;
+}
+
+static int use(int fd)
+{
+    int info = 0, rc = devctl(fd, DCMD_TEST_NONE, NULL, 0, &info);
+    return rc == EOK && info != 77 ? -1 : rc;
+}
+
+static int cmd_watch(const char *path, int seconds)
+{
+    int fd = open(path, O_RDWR), last = -1, last_new = -1;
+    double start = now();
+
+    while (now() - start < seconds) {
+        int rc = use(fd);
+        if (rc != last)
+            printf("watch: open file: %s\n", strerror(rc));
+        last = rc;
+        if (rc != EOK) {
+            int again = open(path, O_RDWR);
+            int rc2 = again < 0 ? errno : use(again);
+            if (rc2 != last_new)
+                printf("watch: opened again: %s\n", strerror(rc2));
+            last_new = rc2;
+            if (again >= 0)
+                close(again);
+        }
+        usleep(50000);
+    }
+    printf("watch: end\n");
+    return 0;
+}
+
 static int cmd_udp(const char *text)
 {
     char msg[128];
@@ -886,6 +955,12 @@ int main(int argc, char **argv)
         return cmd_hammer(argv[2], argv[3], atoi(argv[4]));
     if (strcmp(cmd, "race") == 0 && argc == 5)
         return cmd_race(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "equal") == 0 && argc == 5)
+        return cmd_equal(argv[2], argv[3], argv[4]);
+    if (strcmp(cmd, "load") == 0 && argc == 4)
+        return cmd_load(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "watch") == 0 && argc == 4)
+        return cmd_watch(argv[2], atoi(argv[3]));
     if (strcmp(cmd, "udp") == 0 && argc == 3)
         return cmd_udp(argv[2]);
     if (strcmp(cmd, "trickle") == 0 && argc == 4)
@@ -902,6 +977,9 @@ int main(int argc, char **argv)
                     "       qnot-check flood <path> <n> <seconds>\n"
                     "       qnot-check hammer <dir> <id> <seconds>\n"
                     "       qnot-check race <address> <path> <n>\n"
+                    "       qnot-check equal <kind> <local> <remote>\n"
+                    "       qnot-check load <path> <seconds>\n"
+                    "       qnot-check watch <path> <seconds>\n"
                     "       qnot-check udp <text>\n"
                     "       qnot-check trickle <address> <seconds>\n");
     return 2;

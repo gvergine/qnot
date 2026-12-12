@@ -609,6 +609,10 @@ int main(int argc, char **argv)
      * (/net/<node>/dev/ser1) must not stop qnotd. Its read fails with EIO. */
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
+    /* The server of a FIFO without readers sends SIGPIPE to the process that
+     * writes: here qnotd, for a program on another node. That node's qnotd
+     * signals the program, see client_reply(). */
+    signal(SIGPIPE, SIG_IGN);
 
     logf_(1, "%s serving " QNOT_MOUNT " (transport %s)", name, transport);
 

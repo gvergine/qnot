@@ -70,7 +70,13 @@ class Node:
         if not self.wait(r"serving /net", 120):
             raise RuntimeError(f"node{self.number} does not start:\n"
                                + self.text[-1500:])
-        served = self.logged("serving /net", since)
+        # The rest of the line can still be on its way.
+        end = time.time() + 5
+        while (served := self.logged("serving /net", since)) is None:
+            if time.time() > end:
+                raise RuntimeError(f"node{self.number}: no time of serving /net"
+                                   f" since {since}: {self.log[-5:]}")
+            time.sleep(0.01)
         time.sleep(0.5)
         self.send("\r")
         out, rc = self.sh("umount /config; mount -t qnx6 /dev/hd0 /lab && "
@@ -87,10 +93,10 @@ class Node:
                 return
             now = time.time()
             data = data.decode("latin1").replace("\r", "")
+            *lines, rest = (rest + data).split("\n")
             with self.lock:
                 self.text += data
-            *lines, rest = (rest + data).split("\n")
-            self.log += [(now, line) for line in lines]
+                self.log += [(now, line) for line in lines]
 
     def wait(self, pattern, seconds, start=0):
         end = time.time() + seconds
@@ -221,6 +227,18 @@ def test_testrm():
               program="qnot-testrm")
 
 
+def test_equal():
+    """The same calls on local paths and on paths of another node."""
+    nodes = boot([1, 2])
+    for n in nodes.values():
+        n.sh("qnot-testrm & :")
+    time.sleep(1)
+    for kind, path in (("file", "/lab/t"), ("fifo", "/lab/t"), ("shm", "/dev/shmem"),
+                       ("device", "/dev/qnot-test"), ("tty", "/dev/ser1"),
+                       ("proc", "/proc"), ("null", "/dev")):
+        run_check(nodes[1], f"equal {kind} {path} /net/node2{path}", f"{kind}:")
+
+
 def test_notify():
     """select(), poll() and ionotify()."""
     nodes = boot([1, 2, 3])
@@ -339,17 +357,25 @@ def test_interrupt():
 
 
 def test_flood():
-    """More requests than a node accepts, to a server that does not answer."""
-    nodes = boot([1, 2])
+    """More requests than a node accepts, to a server that does not answer.
+    Another node must not notice."""
+    nodes = boot([1, 2, 3])
+    nodes[2].sh("qnot-check echo /lab/t 1 & :")
     nodes[2].sh("qnot-testrm -s & :")
     time.sleep(1)
-    nodes[1].sh("ls /net/node2/dev/qnot-stall")     # connects the nodes
+    for i in (1, 3):                                # connects the nodes
+        nodes[i].sh("ls /net/node2/dev/qnot-stall")
+        nodes[i].sh("ls /net/node2/lab/t")
     before = nodes[2].qnotd()
     start = len(nodes[1].text)
     nodes[1].send("qnot-check flood /net/node2/dev/qnot-stall 400 10\r")
     time.sleep(5)
     during = nodes[2].qnotd()
-    check(during[1] <= 64 + 12, f"qnotd has {during[1]} threads meanwhile")
+    check(during[1] <= 64 + 14, f"qnotd has {during[1]} threads meanwhile")
+    out, _ = nodes[3].sh("qnot-check pingpong /net/node2/lab/t 1 500")
+    match = re.search(r"pass: (500 of 500 .*longest ([\d.]+) ms)", out)
+    check(match and float(match.group(2)) < 500,
+          f"node3 meanwhile: {match.group(1) if match else out}")
     match = nodes[1].wait(r"^(pass|FAIL): (.* clients at once: (\d+) refused.*)$",
                           60, start)
     # 64 run and 256 wait.
@@ -361,6 +387,97 @@ def test_flood():
           f"descriptors of qnotd: {before[2]} before, {after[2]} after")
     check(nodes[1].sh("ls /net/node2/dev/qnot-stall")[1] == 0,
           "node2 still serves node1")
+
+
+def test_stuck():
+    """A resource manager receives no messages any more, and the node that has
+    files open there is lost."""
+    nodes = boot([1, 2, 3])
+    nodes[2].sh("qnot-check echo /lab/t 1 & :")
+    nodes[2].send("qnot-testrm & pid=$!\r")
+    time.sleep(1)
+    for i in (1, 3):                                # connects the nodes
+        nodes[i].sh("ls /net/node2/lab/t")
+    before = nodes[2].qnotd()
+    for _ in range(10):                             # files in use, and idle ones
+        nodes[1].sh("qnot-check watch /net/node2/dev/qnot-test 600 & :")
+        nodes[1].sh("sleep 600 < /net/node2/dev/qnot-test & :")
+    time.sleep(1)
+    during = nodes[2].qnotd()
+    check(during[2] >= before[2] + 20,
+          f"descriptors of qnotd: {before[2]} before, {during[2]} with 20 files")
+    nodes[2].sh("kill -STOP $pid")
+    time.sleep(1)
+    begin = time.time()
+    nodes[1].kill()
+    time.sleep(6)
+    check(nodes[2].logged("peer down: node1", begin), "node2 lost node1")
+    out, _ = nodes[3].sh("qnot-check pingpong /net/node2/lab/t 1 500")
+    match = re.search(r"pass: (500 of 500 .*longest ([\d.]+) ms)", out)
+    check(match and float(match.group(2)) < 500,
+          f"node3 meanwhile: {match.group(1) if match else out}")
+    nodes[1].start()
+    time.sleep(3)
+    out, rc = nodes[1].sh("ls /net/node2/lab", 15)
+    check(rc == 0, "node1 returns and reads a directory of node2")
+    nodes[2].sh("kill -CONT $pid")
+    time.sleep(3)
+    after = nodes[2].qnotd()
+    check(after[0] == before[0] and after[2] <= before[2] + 1,
+          f"descriptors of qnotd: {after[2]} after the manager continues")
+
+
+def test_load():
+    """Several programs on three nodes, on shared and on own files."""
+    nodes = boot([1, 2, 3])
+    for n in nodes.values():
+        n.sh("qnot-testrm & :")
+    time.sleep(1)
+    start = {i: len(n.text) for i, n in nodes.items()}
+    for i, n in nodes.items():
+        for j in nodes:
+            n.sh(f"qnot-check load /net/node{j}/dev/qnot-test 30 & :")
+            n.sh(f"qnot-check hammer /net/node{j}/lab/t {i}a 30 & :")
+            n.sh(f"qnot-check hammer /net/node{j}/lab/t {i}b 30 & :")
+    for i, n in nodes.items():
+        end = time.time() + 60
+        while time.time() < end:
+            found = re.findall(r"(pass|FAIL): (.*(?:shared device|hammer).*)$",
+                               n.text[start[i]:], re.M)
+            if len(found) == 9:
+                break
+            time.sleep(1)
+        check(len(found) == 9, f"node{i}: {len(found)} of 9 programs ended")
+        for result, what in found:
+            failed = re.search(r"(\d+) failed", what)
+            check(result == "pass" and (not failed or failed.group(1) == "0"),
+                  f"node{i}: {what}")
+
+
+def test_restart():
+    """A resource manager is restarted while a program uses it."""
+    nodes = boot([1, 2])
+
+    def manager():
+        nodes[2].send("qnot-testrm & pid=$!\r")
+        time.sleep(1)
+
+    manager()
+    start = {i: len(n.text) for i, n in nodes.items()}
+    nodes[2].sh("qnot-check watch /dev/qnot-test 8 & :")
+    nodes[1].sh("qnot-check watch /net/node2/dev/qnot-test 8 & :")
+    time.sleep(2)
+    nodes[2].sh("kill $pid")
+    time.sleep(2)
+    manager()
+    seen = {}
+    for i, n in nodes.items():
+        n.wait("watch: end", 20, start[i])
+        seen[i] = re.findall(r"watch: (.*: .*)$", n.text[start[i]:], re.M)
+    check(seen[1] == seen[2], f"a program on node1 sees {seen[1]}, "
+          f"on node2 {seen[2]}")
+    check(len(seen[1]) > 3 and seen[1][-1] == "opened again: No error",
+          "the device can be opened again")
 
 
 def test_stop():

@@ -16,7 +16,8 @@
  * the offset, and written while the store is not full. Every write signals
  * input.
  */
-#include <devctl.h>
+#include "qnot_testrm.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -36,16 +37,6 @@
 #define DEVICE     "/dev/qnot-test"
 #define STALLED    "/dev/qnot-stall"
 #define STORE_MAX  65536
-#define BLOCK      8192
-
-/* In: seq and data. Out: seq + 1 and every byte inverted, in reverse order.
- * The status that devctl() returns separately is the sum of the input bytes. */
-struct test_block {
-    uint32_t seq;
-    uint8_t  data[BLOCK];
-};
-
-#define DCMD_QNOT_TEST  __DIOTF(_DCMD_MISC, 0x51, struct test_block)
 #define DCMD_UNKNOWN    __DIOTF(_DCMD_MISC, 0x52, uint32_t)
 
 static iofunc_attr_t g_attr;            /* nbytes: how much of g_store is used */
@@ -58,9 +49,9 @@ static int transform(const struct test_block *in, struct test_block *out)
 {
     int sum = 0;
     out->seq = in->seq + 1;
-    for (size_t i = 0; i < BLOCK; i++) {
+    for (size_t i = 0; i < TEST_BLOCK; i++) {
         sum += in->data[i];
-        out->data[BLOCK - 1 - i] = (uint8_t)~in->data[i];
+        out->data[TEST_BLOCK - 1 - i] = (uint8_t)~in->data[i];
     }
     return sum;
 }
@@ -144,23 +135,60 @@ static int t_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)
 
 static int t_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
 {
-    static struct test_block in;
-    static struct {
-        struct _io_devctl_reply h;
-        struct test_block       b;
-    } out;
+    static struct test_block in, out;
+    struct _io_devctl_reply h = { 0 };
+    size_t n = msg->i.nbytes;
+    const void *data = &out;
+    uint8_t *any = NULL;
+    iov_t iov[2];
 
-    if (msg->i.dcmd != (int)DCMD_QNOT_TEST) {
+    switch ((unsigned)msg->i.dcmd) {
+    case DCMD_TEST_NONE:
+        h.ret_val = 77;
+        break;
+    case DCMD_TEST_FROM:
+        out.seq = 1;
+        for (size_t i = 0; i < TEST_BLOCK; i++)
+            out.data[i] = (uint8_t)(3 * i);
+        h.nbytes = sizeof out;
+        break;
+    case DCMD_QNOT_TEST:
+    case DCMD_TEST_TO:
+    case DCMD_TEST_SHORT:
+        if (n != sizeof in ||
+            resmgr_msgget(ctp, &in, sizeof in, sizeof msg->i) != sizeof in)
+            return EINVAL;
+        h.ret_val = transform(&in, &out);
+        h.nbytes = msg->i.dcmd == (int)DCMD_QNOT_TEST ? sizeof out
+                 : msg->i.dcmd == (int)DCMD_TEST_SHORT ? 100 : 0;
+        break;
+    case DCMD_TEST_ANY:
+        if ((any = malloc(n ? n : 1)) == NULL)
+            return ENOMEM;
+        if (resmgr_msgget(ctp, any, n, sizeof msg->i) != (ssize_t)n) {
+            free(any);
+            return EINVAL;
+        }
+        for (size_t i = 0; i < n; i++)
+            any[i] = (uint8_t)~any[i];
+        data = any;
+        h.nbytes = (uint32_t)n;
+        break;
+    case DCMD_TEST_ERROR: {
+        uint32_t err = 0;
+        if (resmgr_msgget(ctp, &err, sizeof err, sizeof msg->i) != sizeof err)
+            return EINVAL;
+        return (int)err;
+    }
+    default: {
         int rc = iofunc_devctl_default(ctp, msg, ocb);
         return rc == _RESMGR_DEFAULT ? ENOTTY : rc;
     }
-    if (msg->i.nbytes != sizeof in ||
-        resmgr_msgget(ctp, &in, sizeof in, sizeof msg->i) != sizeof in)
-        return EINVAL;
-    memset(&out.h, 0, sizeof out.h);
-    out.h.ret_val = transform(&in, &out.b);
-    out.h.nbytes = sizeof out.b;
-    MsgReply(ctp->rcvid, EOK, &out, sizeof out);
+    }
+    SETIOV(&iov[0], &h, sizeof h);
+    SETIOV(&iov[1], (void *)data, h.nbytes);
+    MsgReplyv(ctp->rcvid, EOK, iov, 2);
+    free(any);
     return _RESMGR_NOREPLY;
 }
 
@@ -379,7 +407,7 @@ static int check(const char *path)
     ok = true;
     for (uint32_t n = 0; n < 100 && ok; n++) {
         in.seq = n;
-        for (size_t i = 0; i < BLOCK; i++)
+        for (size_t i = 0; i < TEST_BLOCK; i++)
             in.data[i] = (uint8_t)(i * 7 + n + (i >> 8));
         sum = transform(&in, &want);
         got = in;

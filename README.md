@@ -69,6 +69,10 @@ A node appears in `/net` within about one second. It disappears after three
 seconds without contact. Calls that wait for a lost node fail with `EHOSTDOWN`.
 Files that were open on that node stay invalid after it returns.
 
+A program sees the restart of a server on another node as it sees a restart on
+its own node. Calls on open files fail with `EBADF`, and the program must open the
+path again.
+
 ## Limitations
 
 - qnot has no authentication and no encryption. The remote node compares the uid
@@ -84,16 +88,24 @@ Files that were open on that node stay invalid after it returns.
   therefore keeps the event, and the remote `qnotd` registers its own event with
   the server and reports when it fires. Each wakeup costs one network message.
 - `mmap()` fails with `ENOSYS`. A node therefore cannot run a program from `/net`.
+- Locks of `fcntl()` and `lockf()` fail with `ENOLCK`. They belong to a process,
+  and the server on the other node sees only `qnotd`. Locks of `flock()` work.
 - inotify does not work on remote files. `tail -f` from toybox needs inotify;
   `tail -F` works.
 - `ConnectAttach()` to a process on another node does not work. Message queues,
   semaphores and sockets on other nodes do not work either.
+- `chown()` by a user other than root fails with `EPERM`. The QNX6 file system
+  returns `EACCES`.
+- The reply to `MsgSend()` on a file descriptor can be shorter than the buffer of
+  the program. qnot then fills the rest of the buffer with zeros. The reply to a
+  `devctl()` leaves the rest unchanged.
 - One read or write transfers at most 1 MiB and then returns a short count. Other
   messages above 1 MiB fail with `EMSGSIZE`.
-- A node executes at most 64 remote requests at the same time and keeps at most
-  1024 files open for other nodes. Further requests wait: at most 256 requests
-  and 16 MiB for each client node. Requests beyond that fail with `EAGAIN`, and
-  `select()`, `poll()` and `ionotify()` with `ENOMEM`.
+- A node executes at most 64 requests at the same time for each client node, and
+  256 in total. It keeps at most 1024 files open for other nodes. Further
+  requests wait: at most 256 requests and 16 MiB for each client node. Requests
+  beyond that fail with `EAGAIN`, and `select()`, `poll()` and `ionotify()` with
+  `ENOMEM`.
 
 ## Build
 
@@ -149,8 +161,13 @@ mkifs -r install tests/lab/buildfiles/x86_64.ifs.build install/x86_64.ifs
 tests/lab/lab.py --ifs install/x86_64.ifs --check install/x86_64/bin/qnot-check
 ```
 
-All tests take about 15 minutes. `lab.py --help` lists them. For aarch64le,
+All tests take about 20 minutes. `lab.py --help` lists them. For aarch64le,
 replace `x86_64` with `aarch64le` and add `--arch aarch64le`.
+
+The test `equal` runs the same calls on a local path and on a path of another
+node. It compares the return values, `errno`, the data and the attributes. It
+covers files, FIFOs, shared memory, a serial port, `/proc`, `/dev/null` and
+`/dev/qnot-test`.
 
 The following command starts one node for manual use. Its argument 1 selects the
 name `node1` and the address 10.0.0.1. Start each node in its own terminal.

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(qnot VERSION 0.1.2 LANGUAGES C)
+project(qnot VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -35,7 +35,7 @@ add_executable(qnot-testrm src/testrm/qnot_testrm.c)
 install(TARGETS qnot-testrm RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
 
 # Checks for files and devices on other nodes, used by tests/lab.
-add_executable(qnot-check tests/qnx/qnot_check.c)
+add_executable(qnot-check tests/qnx/qnot_check.c tests/qnx/qnot_equal.c)
 target_link_libraries(qnot-check PRIVATE socket)
 target_include_directories(qnot-check PRIVATE src)
 install(TARGETS qnot-check RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

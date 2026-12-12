@@ -24,9 +24,11 @@
 #include "proto.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -73,6 +75,9 @@ struct pending {
     char               peer[QNOT_NAME_MAX + 1];
     struct _io_connect connect;         /* READLINK: needed for the reply */
     bool               is_stat;         /* the reply is a struct stat */
+    bool               is_write;
+    pid_t              pid;
+    int                tid;
     unsigned           number;
 
     /* _IO_NOTIFY: the message as it came, and the event to be armed. */
@@ -201,6 +206,8 @@ static struct pending *pending_new(const resmgr_context_t *ctp,
     if (p) {
         p->op = op;
         p->rcvid = ctp->rcvid;
+        p->pid = ctp->info.pid;
+        p->tid = ctp->info.tid;
         snprintf(p->peer, sizeof p->peer, "%s", peer);
     }
     return p;
@@ -482,6 +489,10 @@ void client_event(const char *peer, const struct qnot_hdr *h)
  * a message the resource manager library answers the client itself when the
  * handler returns, even with _RESMGR_NOREPLY. So the flag that announces the
  * array is hidden from it; the handler reads the message again from the client.
+ *
+ * For _IO_PATHCONF the library wants the answer from the handler at once, and
+ * does not give it the rcvid. So the library gets to see another type of
+ * message, which the handler answers in the same way.
  */
 void client_prepare(resmgr_context_t *ctp)
 {
@@ -490,6 +501,8 @@ void client_prepare(resmgr_context_t *ctp)
     if (ctp->rcvid > 0 && (size_t)ctp->info.msglen >= sizeof *m &&
         (m->type == _IO_NOTIFY || m->type == _IO_NOTIFY64))
         m->flags &= (int)~_NOTIFY_COND_EXTEN;
+    if (ctp->rcvid > 0 && m->type == _IO_PATHCONF)
+        ctp->msg->type = _IO_SYNC;
 }
 
 /*
@@ -683,6 +696,7 @@ static int forward(resmgr_context_t *ctp, RESMGR_OCB_T *base)
         free(buf);
         return ENOMEM;
     }
+    p->is_write = type == _IO_WRITE || type == _IO_WRITE64;
     if (type == _IO_STAT && len >= sizeof(struct _io_stat)) {
         struct _io_stat m;
         memcpy(&m, body, sizeof m);
@@ -720,21 +734,35 @@ FORWARD(read, io_read_t)
 FORWARD(write, io_write_t)
 FORWARD(stat, io_stat_t)
 FORWARD(devctl, io_devctl_t)
-FORWARD(pathconf, io_pathconf_t)
 FORWARD(lseek, io_lseek_t)
 FORWARD(chmod, io_chmod_t)
 FORWARD(chown, io_chown_t)
 FORWARD(utime, io_utime_t)
 FORWARD(fdinfo, io_fdinfo_t)
-FORWARD(lock, io_lock_t)
 FORWARD(space, io_space_t)
 FORWARD(shutdown, io_shutdown_t)
 FORWARD(msg, io_msg_t)
-FORWARD(sync, io_sync_t)
+FORWARD(sync, io_sync_t)            /* and _IO_PATHCONF, see client_prepare() */
 FORWARD(power, io_power_t)
 FORWARD(acl, io_acl_t)
 REFUSE(mmap, io_mmap_t)
 REFUSE(openfd, io_openfd_t)
+
+/*
+ * Locks of fcntl() and lockf() belong to a process. For the server on the peer
+ * that is always qnotd: it would give the same lock to two programs, and drop
+ * it when one of them closes the file. Locks of flock() belong to the open
+ * file, which is right.
+ */
+static int io_lock(resmgr_context_t *ctp, io_lock_t *msg, RESMGR_OCB_T *ocb)
+{
+    short type;                         /* l_type of the struct flock */
+
+    if (resmgr_msgread(ctp, &type, sizeof type, sizeof msg->i) !=
+        (ssize_t)sizeof type)
+        return EINVAL;
+    return (type & F_FLOCK) ? forward(ctp, ocb) : ENOLCK;
+}
 
 /* On a file whose node is lost everything is ready, so that poll() returns and
  * the next call on the file reports the error. */
@@ -863,6 +891,8 @@ void client_reply(const char *peer, const void *buf, size_t len)
     }
     uint32_t met = p->notify ? notify_replied(p, &h, data, len) : 0;
     if (h.status < 0) {
+        if (h.status == -EPIPE && p->is_write)
+            (void)SignalKill(0, p->pid, p->tid, SIGPIPE, SI_USER, 0);
         MsgError(p->rcvid, -h.status);
     } else if (p->notify) {
         reply_notify(p->rcvid, p->notify, p->notify_len, met, p->room);
@@ -1009,7 +1039,6 @@ int client_start(dispatch_t *dpp, void (*log)(int level, const char *fmt, ...))
     g_io_funcs.notify64   = io_notify;
     g_io_funcs.devctl     = io_devctl;
     g_io_funcs.unblock    = io_unblock;
-    g_io_funcs.pathconf   = io_pathconf;
     g_io_funcs.lseek      = io_lseek;
     g_io_funcs.chmod      = io_chmod;
     g_io_funcs.chown      = io_chown;
