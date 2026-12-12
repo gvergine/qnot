@@ -1,0 +1,190 @@
+###############################################################################
+#
+# Example image for qnot: network, qnotd, a shell and an optional disk
+#
+# Target: QEMU AArch64 'virt' machine (qemu-system-aarch64 -machine virt)
+#
+# Devices are virtio-mmio (no PCI):
+#   config:   -drive file=config.qnx6fs,if=none,format=raw,readonly=on,id=cfg
+#             -device virtio-blk-device,drive=cfg
+#   network:  -netdev user,id=net0 -device virtio-net-device,netdev=net0
+#
+# The config disk must be the FIRST virtio device on the QEMU command line:
+# QEMU gives it the last virtio-mmio slot (0x0a003e00, SPI 47 = IRQ 79), which
+# is where devb-virtio looks. If present, it is mounted read-only on /config.
+# vtnet0 is found through the FDT. /usr/bin/setup_network.sh sets it to
+# 10.0.0.<N>/24, where N is the last digit of its MAC address (node<N>): give
+# each node its own MAC with -device virtio-net-device,...,mac=52:54:00:00:00:0<N>.
+#
+# Build it from the root of qnot, after "cmake --install":
+#   mkifs -r install tests/lab/buildfiles/aarch64le.ifs.build aarch64le.ifs
+# tests/lab/run_aarch64.sh starts a node with it.
+#
+###############################################################################
+
+# QEMU loads a raw '-kernel' image on 'virt' at RAM base (0x40000000) + 0x80000
+[image=0x40080000]
+[virtual=aarch64le,raw] boot = {
+    # Use the QEMU 'virt' board startup; it picks up QEMU's generated FDT
+    startup-qemu-virt -v
+    PATH=/proc/boot
+    LD_LIBRARY_PATH=/proc/boot
+    procnto-smp-instr
+}
+
+[+script] startup-script = {
+    display_msg Welcome to QNX OS 8.0! 
+    # These env variables get inherited by all programs which follow
+    SYSNAME=nto
+    TERM=qansi
+    PATH=/proc/boot:/usr/sbin
+    LD_LIBRARY_PATH=/proc/boot:/usr/lib:/lib/dll
+    # PL011 UART0 on 'virt': base 0x9000000, SPI 1 (IRQ 33). -F: no HW flow control
+    devc-serpl011 -e -F 0x9000000,33 &
+    reopen /dev/ser1
+
+    # System logger: io-sock and the drivers log through it
+    slogger2 &
+    waitfor /dev/slog2 5
+    # Pipe manager, for shell pipelines
+    pipe &
+    waitfor /dev/pipe 5
+    # Entropy source: io-sock needs /dev/random
+    random &
+    waitfor /dev/random 5
+
+    # inotify, used by tail -f. Must run before the disk driver, which connects to
+    # it. Works on disk filesystems, not in /tmp (/dev/shmem)
+    fsevmgr &
+    waitfor /dev/fsnotify 5
+
+    # Configuration disk: first virtio-blk device, mounted read-only on /config
+    display_msg Mounting configuration disk...
+    devb-virtio virtio smem=0x0a003e00,irq=79 &
+    ksh -c "if waitfor /dev/hd0 5 2>/dev/null; then mount -t qnx6 -r /dev/hd0 /config && echo /config mounted; else echo no configuration disk; fi"
+
+    /usr/bin/setup_network.sh
+
+    # qnot: /net lists the other nodes (logs peers on the console)
+    /usr/sbin/qnotd -o if=vtnet0 &
+
+    [+session] /bin/sh &
+}
+
+# shared libraries
+/usr/lib/ldqnx-64.so.2=ldqnx-64.so.2
+libc.so
+libcam.so.2
+libcrypto.so.3
+libexpat.so.2
+libfdt.so.1
+libfsnotify.so.1
+libgcc_s.so.1
+libjail.so.1
+libm.so
+libpci.so.3.0
+libqcrypto.so.1.0
+libqh.so.1
+libsecpol.so.1
+libslog2.so.1
+libslog2parse.so.1
+libsocket.so.4
+libtracelog.so.1
+libxo.so.0
+libz.so
+
+# DLLs: block devices, filesystem, networking
+/lib/dll/cam-disk.so=cam-disk.so
+/lib/dll/devs-vtnet_mmio.so=devs-vtnet_mmio.so
+/lib/dll/fs-qnx6.so=fs-qnx6.so
+/lib/dll/io-blk.so=io-blk.so
+/lib/dll/mods-fdt.so=mods-fdt.so
+/lib/dll/qcrypto-openssl-3.so=qcrypto-openssl-3.so
+
+# tools
+ksh
+mount
+pidin
+shutdown
+toybox
+umount
+waitfor
+
+# networking tools
+arp
+if_up
+ifconfig
+netstat
+ping
+route
+sysctl
+traceroute
+hostname
+
+# drivers
+devb-virtio
+devc-serpl011
+fsevmgr
+io-sock
+pipe
+random
+slog2info
+slogger2
+
+# crypto provider for random (/dev/random), which io-sock needs
+[uid=0 gid=0 perms=0444] /etc/qcrypto.conf = {
+openssl-3 tags=*
+}
+
+# links
+[type=link] /bin/sh=/proc/boot/ksh
+[type=link] /tmp=/dev/shmem
+[type=link] cat=toybox
+[type=link] chmod=toybox
+[type=link] dd=toybox
+[type=link] echo=toybox
+[type=link] grep=toybox 
+[type=link] ln=toybox
+[type=link] head=toybox
+[type=link] ls=toybox
+[type=link] mkdir=toybox
+[type=link] rm=toybox
+[type=link] sleep=toybox
+[type=link] tail=toybox
+[type=link] uname=toybox
+
+# qnot (started above, after the network)
+[perms=0755] /usr/sbin/qnotd=qnotd
+/lib/dll/qnot-tcp.so=qnot-tcp.so
+# test resource manager, not started: qnot-testrm &
+[perms=0755] /usr/sbin/qnot-testrm=qnot-testrm
+# demo
+[perms=0755] /usr/sbin/snowball.sh=snowball.sh
+
+[perms=0755] /usr/bin/setup_network.sh = {
+#!/bin/sh
+# Start networking, then name the node and set its address from the last
+# digit of vtnet0's MAC address: ...:0N -> hostname nodeN, 10.0.0.N/24.
+# (No indentation in this file: "#!/bin/sh" must be the first characters.)
+
+# io-sock with the virtio-net MMIO driver (devices from the FDT)
+io-sock -m fdt -d vtnet_mmio &
+waitfor /dev/socket 10
+
+# /dev/socket appears as soon as io-sock is up, but the driver attaches
+# vtnet0 a little later: wait until it is present (if_up default: 5 s).
+if_up -p vtnet0 || exit 1
+
+set -- $(ifconfig vtnet0 | grep ether); mac=$2
+last_digit_mac=$\{mac#$\{mac%?\}\}
+case $last_digit_mac in
+[1-9]) ;;
+*)  echo "setup_network: MAC '$mac' must end in 1-9" >&2
+    exit 1 ;;
+esac
+node_name=node$last_digit_mac
+
+echo "Setting up network for $node_name..."
+hostname $node_name
+ifconfig vtnet0 10.0.0.$last_digit_mac/24 up
+}

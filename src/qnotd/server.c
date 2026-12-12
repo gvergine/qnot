@@ -1,0 +1,1140 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Server side of qnotd.
+ *
+ * Requests from peers are executed by worker threads. A request occupies its
+ * thread until the local server answers it, which can take long (a read from
+ * a serial port, say), so a thread is started whenever none is idle, up to
+ * MAX_WORKERS. Beyond that requests wait.
+ *
+ *   CONNECT  replays the client's path operation (open, unlink, mkdir,
+ *            readlink, rename, link, symlink) after checking the client's
+ *            uid and gid against owner and mode. An open returns a handle.
+ *   IO     sends the client's raw QNX message to the local file descriptor
+ *          with MsgSend() and returns the status and the raw reply.
+ *   CLOSE  closes the file descriptor.
+ *   CANCEL interrupts a request: its thread gets a signal, which makes
+ *          MsgSend() or open() return EINTR.
+ *
+ * An _IO_NOTIFY message asks the local server for an event. It gets a pulse to
+ * a thread of qnotd, which tells the peer with EVENT.
+ *
+ * Handles belong to the peer that opened them; they are closed when that
+ * peer is lost.
+ */
+#include "server.h"
+#include "notify.h"
+#include "proto.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <sys/iomsg.h>
+#include <sys/neutrino.h>
+
+#define MAX_WORKERS  64
+#define MAX_IDLE     4              /* idle threads beyond this exit */
+#define MAX_HANDLES  1024           /* a power of two */
+#define CANCEL_SIG   SIGUSR1
+
+/*
+ * An open file of a peer. The number the peer uses (id) combines the slot
+ * with a counter, so that a number from before a CLOSE, a lost peer or a
+ * restart of qnotd does not match what was opened later.
+ */
+struct handle {
+    bool     used;
+    bool     closing;               /* close when refs drops to 0 */
+    unsigned refs;                  /* requests using fd now */
+    uint32_t id;
+    int      fd;
+    uid_t    uid;                   /* who opened it */
+    gid_t    gid;
+    char     peer[QNOT_NAME_MAX + 1];
+
+    /* _IO_NOTIFY. Held from before the local server gets the message until
+     * the reply is sent: arms reach it in the order of their numbers, and the
+     * peer has the reply before the event. */
+    pthread_mutex_t nlock;
+    uint32_t        arm_first;      /* g_arm of the slot when this was opened */
+
+    /* A directory, see dir_message(). */
+    char           *dirpath;        /* NULL: not a directory */
+    pthread_mutex_t dlock;          /* protects the rest */
+    DIR            *dir;            /* opened by the first read */
+    struct dirent  *dnext;          /* read, but did not fit in a reply */
+    off_t           dpos;           /* entries returned so far */
+};
+
+struct job {
+    struct job     *next;
+    char            peer[QNOT_NAME_MAX + 1];
+    struct qnot_hdr h;
+    size_t          len;            /* of the whole message */
+    unsigned char  *buf;
+    bool            running;
+    bool            cancelled;
+    pthread_t       thread;         /* valid while running */
+};
+
+static void (*g_log)(int level, const char *fmt, ...);
+
+static const struct qnot_transport *g_t;
+static void                        *g_tctx;
+static pthread_mutex_t              g_tlock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct handle   g_handles[MAX_HANDLES];
+static pthread_mutex_t g_hlock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t        g_hcount;        /* upper part of the next handle id */
+
+/*
+ * The number of the last arm per slot of g_handles; not reset when a slot is
+ * used again. The value of the pulse holds the slot and the lower bits of the
+ * number, and leaves the upper 4 bits to the server, for the conditions.
+ */
+#define ARM_BITS  18
+#define ARM_MASK  ((1u << ARM_BITS) - 1)
+_Static_assert(MAX_HANDLES <= 1 << (28 - ARM_BITS), "slot and arm need 28 bits");
+static uint32_t        g_arm[MAX_HANDLES];
+static struct sigevent g_event;         /* registered; a pulse to notifier() */
+static int             g_notify_chid;
+
+/* Queued and running requests, oldest first. A request stays on the list
+ * until its reply is sent. */
+static struct job     *g_jobs;
+static unsigned        g_waiting;       /* jobs not running yet */
+static unsigned        g_workers, g_idle;
+static pthread_mutex_t g_jlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_jcond = PTHREAD_COND_INITIALIZER;
+
+/* ------------------------------------------------------------------ */
+/* Replies                                                             */
+/* ------------------------------------------------------------------ */
+
+static void send_msg(const char *peer, const struct qnot_hdr *h,
+                     const void *data, size_t len)
+{
+    const struct qnot_transport *t;
+    void *ctx;
+
+    pthread_mutex_lock(&g_tlock);
+    t = g_t;
+    ctx = g_tctx;
+    pthread_mutex_unlock(&g_tlock);
+    if (!t)
+        return;
+
+    size_t total = sizeof(struct qnot_hdr) + len;
+    unsigned char *msg = malloc(total);
+    if (!msg)
+        return;
+    memcpy(msg, h, sizeof *h);
+    if (len)
+        memcpy(msg + sizeof *h, data, len);
+
+    /* If this fails the peer was lost, and its client has been told so. */
+    int rc = t->send(ctx, peer, msg, total);
+    if (rc)
+        g_log(1, "send to %s: %s", peer, strerror(rc));
+    free(msg);
+}
+
+static void send_reply(const char *peer, const struct qnot_hdr *req,
+                       uint32_t handle, int32_t status,
+                       const void *data, size_t len)
+{
+    struct qnot_hdr h = {
+        .type = (uint16_t)(req->type | QNOT_REPLY),
+        .req_id = req->req_id,
+        .handle = handle,
+        .status = status,
+    };
+    send_msg(peer, &h, data, len);
+}
+
+/* ------------------------------------------------------------------ */
+/* Paths and permissions                                               */
+/* ------------------------------------------------------------------ */
+
+/* Nested /net paths are refused, and so is any ".." component, which
+ * could otherwise lead back into /net. */
+static int check_path(const char *path)
+{
+    const char *p = path;
+    if ((strncmp(p, "net", 3) == 0 && (p[3] == '/' || p[3] == '\0')))
+        return ENOTSUP;
+    while (*p) {
+        const char *end = strchr(p, '/');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == 2 && p[0] == '.' && p[1] == '.')
+            return EACCES;
+        if (!end)
+            break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+/* Checks a path from a request and makes it absolute on this node. */
+static int make_path(const char *rel, char *out, size_t size)
+{
+    int rc = check_path(rel);
+    if (rc)
+        return rc;
+    if (snprintf(out, size, "/%s", rel) >= (int)size)
+        return ENAMETOOLONG;
+    return 0;
+}
+
+/* Permission bits that apply to uid/gid for a file with this owner and mode.
+ * Only the owner, group and other bits are used: no supplementary groups,
+ * ACLs or secpol. */
+static unsigned perm_bits(const struct stat *st, uid_t uid, gid_t gid)
+{
+    if (uid == st->st_uid)
+        return (st->st_mode >> 6) & 7u;
+    if (gid == st->st_gid)
+        return (st->st_mode >> 3) & 7u;
+    return st->st_mode & 7u;
+}
+
+/* Search permission on every directory above the last component. */
+static int check_search(const char *path, uid_t uid, gid_t gid)
+{
+    char dir[PATH_MAX];
+    struct stat st;
+
+    if (uid == 0)
+        return 0;
+    for (const char *p = strchr(path, '/'); p && p[1]; p = strchr(p + 1, '/')) {
+        size_t len = p == path ? 1 : (size_t)(p - path);
+        memcpy(dir, path, len);
+        dir[len] = '\0';
+        if (stat(dir, &st) != 0)
+            return errno;
+        if (!S_ISDIR(st.st_mode))
+            return ENOTDIR;
+        if (!(perm_bits(&st, uid, gid) & 1u))
+            return EACCES;
+    }
+    return 0;
+}
+
+/* Creating or removing a name: write and search permission on the directory
+ * that holds it. In a sticky directory (S_ISVTX, like /tmp) a name can only be
+ * removed by the owner of the file or of the directory. */
+static int check_dir_write(const char *path, uid_t uid, gid_t gid, bool removing)
+{
+    struct stat st;
+    char dir[PATH_MAX];
+
+    if (uid == 0)
+        return 0;
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash == dir)
+        slash[1] = '\0';
+    else if (slash)
+        *slash = '\0';
+    if (stat(dir, &st) != 0)
+        return errno;
+    if ((perm_bits(&st, uid, gid) & 3u) != 3u)
+        return EACCES;
+    if (removing && (st.st_mode & S_ISVTX) && st.st_uid != uid &&
+        lstat(path, &st) == 0 && st.st_uid != uid)
+        return EPERM;
+    return check_search(path, uid, gid);
+}
+
+/* want: rwx bits. nofollow: path may be a symbolic link. Sets *exists and
+ * *isdir. */
+static int check_open(const char *path, unsigned want, int oflag, bool nofollow,
+                      uid_t uid, gid_t gid, bool *exists, bool *isdir)
+{
+    struct stat st;
+    int rc = check_search(path, uid, gid);
+
+    if (rc)
+        return rc;
+    *exists = (nofollow ? lstat(path, &st) : stat(path, &st)) == 0;
+    if (!*exists && (errno != ENOENT || !(oflag & O_CREAT)))
+        return errno;
+    *isdir = *exists && S_ISDIR(st.st_mode);
+    if (uid == 0)                   /* executing needs an x bit even as root */
+        return (want & 1) && *exists && !S_ISDIR(st.st_mode) &&
+               !(st.st_mode & 0111) ? EACCES : 0;
+    if (!*exists)
+        return check_dir_write(path, uid, gid, false);
+    if (oflag & O_TRUNC)
+        want |= 2;
+    return (perm_bits(&st, uid, gid) & want) == want ? 0 : EACCES;
+}
+
+/*
+ * The local server sees qnotd's credentials, not the client's, so what it
+ * would check per message is checked here: changing mode, owner or times
+ * needs the file's owner or root.
+ */
+static int check_message(int fd, const unsigned char *body, size_t len,
+                         uid_t uid, gid_t gid)
+{
+    struct stat st;
+
+    if (uid == 0)
+        return 0;
+    for (;;) {
+        struct _io_combine c;
+        if (len < sizeof c)
+            return 0;
+        memcpy(&c, body, sizeof c);
+        switch (c.type) {
+        case _IO_CHMOD:
+        case _IO_CHOWN:
+        case _IO_UTIME:
+        case _IO_UTIME64:
+        case _IO_ACL:
+            if (fstat(fd, &st) != 0)
+                return errno;
+            if (uid != st.st_uid)
+                return EPERM;
+            if (c.type == _IO_CHOWN) {  /* to itself and its group only */
+                struct _io_chown o;
+                if (len < sizeof o)
+                    return EINVAL;
+                memcpy(&o, body, sizeof o);
+                if ((uid_t)o.uid != uid || (gid_t)o.gid != gid)
+                    return EPERM;
+            }
+            break;
+        default:
+            break;
+        }
+        size_t step = c.combine_len & ~_IO_COMBINE_FLAG;
+        if (!(c.combine_len & _IO_COMBINE_FLAG) || step < sizeof c || step > len)
+            return 0;
+        body += step;
+        len -= step;
+    }
+}
+
+/* qnotd runs as root: hand what it creates to the client's uid and gid. */
+static void give_to(const char *path, int fd, uid_t uid, gid_t gid)
+{
+    if (uid == 0)
+        return;
+    if (fd >= 0)
+        (void)fchown(fd, uid, gid);
+    else
+        (void)lchown(path, uid, gid);
+}
+
+/* Free a slot. Caller holds g_hlock; nobody uses the handle. Returns the file
+ * descriptor, to be closed after g_hlock is released. */
+static int handle_release(struct handle *h)
+{
+    if (h->dir)
+        closedir(h->dir);
+    if (h->dirpath)
+        pthread_mutex_destroy(&h->dlock);
+    pthread_mutex_destroy(&h->nlock);
+    free(h->dirpath);
+    h->used = false;
+    return h->fd;
+}
+
+/* dirpath: malloc'd path of a directory, or NULL. Taken over on success. */
+static int handle_new(const char *peer, int fd, uid_t uid, gid_t gid,
+                      char *dirpath, uint32_t *out)
+{
+    pthread_mutex_lock(&g_hlock);
+    for (uint32_t i = 0; i < MAX_HANDLES; i++) {
+        struct handle *h = &g_handles[i];
+        if (h->used)
+            continue;
+        if (++g_hcount >= UINT32_MAX / MAX_HANDLES)
+            g_hcount = 1;                                 /* id 0 is never used */
+        *h = (struct handle){ .used = true, .fd = fd, .uid = uid, .gid = gid,
+                              .id = g_hcount * MAX_HANDLES + i,
+                              .dirpath = dirpath, .arm_first = g_arm[i] };
+        pthread_mutex_init(&h->nlock, NULL);
+        if (dirpath)
+            pthread_mutex_init(&h->dlock, NULL);
+        snprintf(h->peer, sizeof h->peer, "%s", peer);
+        *out = h->id;
+        pthread_mutex_unlock(&g_hlock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_hlock);
+    return EMFILE;
+}
+
+/* The handle with this id, if it belongs to this peer. Its fd stays open
+ * until handle_put(). */
+static struct handle *handle_get(const char *peer, uint32_t id)
+{
+    struct handle *h = &g_handles[id % MAX_HANDLES];
+    pthread_mutex_lock(&g_hlock);
+    if (h->used && !h->closing && h->id == id && strcmp(h->peer, peer) == 0)
+        h->refs++;
+    else
+        h = NULL;
+    pthread_mutex_unlock(&g_hlock);
+    return h;
+}
+
+/* Drop a reference; with closing set, close as soon as nobody uses it. */
+static void handle_put(struct handle *h, bool closing)
+{
+    int fd = -1;
+    pthread_mutex_lock(&g_hlock);
+    h->refs--;
+    h->closing |= closing;
+    if (h->closing && h->refs == 0)
+        fd = handle_release(h);
+    pthread_mutex_unlock(&g_hlock);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* ------------------------------------------------------------------ */
+/* Messages to local servers                                           */
+/* ------------------------------------------------------------------ */
+
+static void on_cancel(int sig)
+{
+    (void)sig;                      /* only there to end a blocking call */
+}
+
+static bool job_cancelled(struct job *j)
+{
+    pthread_mutex_lock(&g_jlock);
+    bool c = j->cancelled;
+    pthread_mutex_unlock(&g_jlock);
+    return c;
+}
+
+/*
+ * Send a raw message to a file descriptor. Returns the status or -errno; on
+ * success the reply is in *reply (malloc) with its length in *rlen.
+ */
+static int32_t send_raw(struct job *j, int fd, uid_t uid, gid_t gid,
+                        const unsigned char *body, size_t len,
+                        unsigned char **reply, size_t *rlen)
+{
+    /* The client's reply buffer size travels in the request's status. */
+    size_t rmax = j->h.status > 0 ? (size_t)j->h.status : 0;
+    uint16_t type;
+
+    *reply = NULL;
+    *rlen = 0;
+    if (len < sizeof type)
+        return -EINVAL;
+    int rc = check_message(fd, body, len, uid, gid);
+    if (rc)
+        return -rc;
+    if (rmax > QNOT_MSG_MAX - sizeof(struct qnot_hdr))
+        rmax = QNOT_MSG_MAX - sizeof(struct qnot_hdr);
+    if (rmax && (*reply = calloc(1, rmax)) == NULL)
+        return -ENOMEM;
+    if (job_cancelled(j))
+        return -EINTR;
+
+    long st = MsgSend(fd, body, len, *reply, rmax);
+    if (st < 0)
+        return -errno;
+
+    /* MsgSend() does not say how many reply bytes are valid. For a read the
+     * status is the byte count; for anything else send the whole buffer. */
+    memcpy(&type, body, sizeof type);
+    *rlen = rmax;
+    if ((type == _IO_READ || type == _IO_READ64) && (size_t)st < rmax)
+        *rlen = (size_t)st;
+    return (int32_t)st;
+}
+
+/* ------------------------------------------------------------------ */
+/* CONNECT                                                             */
+/* ------------------------------------------------------------------ */
+
+static const char *op_name(unsigned op)
+{
+    static const char *const names[] = {
+        "?", "open", "unlink", "mknod", "readlink", "rename", "link", "symlink",
+    };
+    return op < sizeof names / sizeof names[0] ? names[op] : "?";
+}
+
+/*
+ * stat() and lstat(): an open without access combined with _IO_STAT. Answered
+ * with the same call here, because open() needs read permission, may have side
+ * effects on a device, and cannot open a symbolic link itself.
+ */
+static bool is_stat(const struct qnot_connect *c, const unsigned char *body,
+                    size_t len)
+{
+    struct _io_stat m;
+    if (!(c->flags & QNOT_CF_ONCE) || (c->ioflag & _IO_FLAG_MASK) ||
+        len < sizeof m)
+        return false;
+    memcpy(&m, body, sizeof m);
+    return m.type == _IO_STAT && !(m.combine_len & _IO_COMBINE_FLAG) &&
+           (m.format & _STAT_FORM_MASK) == _STAT_FORM_PREFERRED;
+}
+
+/* Returns the status for the reply. body: combined message, if len > 0. */
+static int32_t c_open(struct job *j, const struct qnot_connect *c,
+                      const char *path, const unsigned char *body, size_t len,
+                      uint32_t *handle, unsigned char **reply, size_t *rlen)
+{
+    /* The low bits of ioflag hold O_ACCMODE + 1: read 1, write 2, execute 4.
+     * 0 means no access, as for stat(). */
+    unsigned access = c->ioflag & _IO_FLAG_MASK, want = 0;
+    int oflag = (int)(c->ioflag & (O_NONBLOCK | O_APPEND | O_DSYNC | O_RSYNC |
+                                   O_SYNC | O_CREAT | O_TRUNC | O_EXCL |
+                                   O_NOFOLLOW | O_DIRECTORY | O_LARGEFILE |
+                                   O_PERMCHECK));
+    uid_t uid = (uid_t)c->uid;
+    gid_t gid = (gid_t)c->gid;
+    bool exists, isdir;
+
+    if (access & _IO_FLAG_RD)
+        want |= 4;
+    if (access & _IO_FLAG_WR)
+        want |= 2;
+    if (access & _IO_FLAG_EX)
+        want |= 1;
+
+    if (is_stat(c, body, len)) {
+        struct stat st = { 0 };
+        int rc = check_search(path, uid, gid);
+        if (rc)
+            return -rc;
+        if ((S_ISLNK((mode_t)c->mode) ? lstat(path, &st) : stat(path, &st)) != 0)
+            return -errno;
+        if ((*reply = malloc(sizeof st)) == NULL)
+            return -ENOMEM;
+        memcpy(*reply, &st, sizeof st);
+        *rlen = sizeof st;
+        /* The status tells the client library which fields are valid. */
+        return _STAT_FORM_PREFERRED;
+    }
+
+    if (access & _IO_FLAG_WR)
+        oflag |= access & _IO_FLAG_RD ? O_RDWR : O_WRONLY;
+    if (access == 0)
+        oflag |= O_NONBLOCK;            /* do not wait for a FIFO's writer */
+    int rc = check_open(path, want, oflag, S_ISLNK((mode_t)c->mode), uid, gid,
+                        &exists, &isdir);
+    if (rc)
+        return -rc;
+    /* access(), and the client library resolving a path: only the check. */
+    if ((c->flags & QNOT_CF_ONCE) && len == 0 && exists)
+        return 0;
+    if (job_cancelled(j))
+        return -EINTR;
+    int fd = open(path, oflag | O_NOCTTY | O_CLOEXEC, (mode_t)(c->mode & 07777));
+    if (fd < 0)
+        return -errno;
+    if (!exists)
+        give_to(path, fd, uid, gid);
+
+    int32_t st = 0;
+    if (len > 0)
+        st = send_raw(j, fd, uid, gid, body, len, reply, rlen);
+    if (st < 0 || (c->flags & QNOT_CF_ONCE)) {
+        close(fd);
+        return st;
+    }
+    char *dirpath = isdir ? strdup(path) : NULL;
+    rc = isdir && !dirpath ? ENOMEM
+                           : handle_new(j->peer, fd, uid, gid, dirpath, handle);
+    if (rc) {
+        free(dirpath);
+        close(fd);
+        return -rc;
+    }
+    /* Cancelled meanwhile: nobody will use the handle. If the peer was lost,
+     * this also closes a handle that server_peer_down() did not see. */
+    if (job_cancelled(j)) {
+        struct handle *h = handle_get(j->peer, *handle);
+        if (h)
+            handle_put(h, true);
+        *handle = 0;
+        return -EINTR;
+    }
+    return st;
+}
+
+static int c_mknod(const struct qnot_connect *c, const char *path)
+{
+    mode_t mode = (mode_t)c->mode;
+    int rc = check_dir_write(path, (uid_t)c->uid, (gid_t)c->gid, false);
+    if (rc)
+        return rc;
+    if (S_ISDIR(mode))
+        rc = mkdir(path, mode & 07777);
+    else if (S_ISFIFO(mode))
+        rc = mkfifo(path, mode & 07777);
+    else
+        rc = mknod(path, mode, 0);
+    if (rc)
+        return errno;
+    give_to(path, -1, (uid_t)c->uid, (gid_t)c->gid);
+    return 0;
+}
+
+static void do_connect(struct job *j, const unsigned char *body, size_t len)
+{
+    const char *peer = j->peer;
+    const struct qnot_hdr *h = &j->h;
+    struct qnot_connect c;
+    char path[PATH_MAX], path2[PATH_MAX], ltext[PATH_MAX];
+    const void *data = NULL;
+    unsigned char *reply = NULL;
+    size_t dlen = 0;
+    uint32_t handle = 0;
+    int32_t status = 0;
+    int rc = 0;
+
+    /* Two NUL-terminated strings after the fixed part. */
+    const char *end = (const char *)body + len, *nul = NULL;
+    const char *rel = (const char *)body + sizeof c, *rel2 = NULL;
+    if (len > sizeof c && (nul = memchr(rel, '\0', (size_t)(end - rel))) != NULL) {
+        rel2 = nul + 1;
+        nul = memchr(rel2, '\0', (size_t)(end - rel2));
+    }
+    if (!nul) {
+        send_reply(peer, h, 0, -EINVAL, NULL, 0);
+        return;
+    }
+    const unsigned char *msg = (const unsigned char *)nul + 1;
+    size_t mlen = (size_t)(end - nul) - 1;
+    memcpy(&c, body, sizeof c);
+    uid_t uid = (uid_t)c.uid;
+    gid_t gid = (gid_t)c.gid;
+
+    path[0] = '\0';
+    rc = make_path(rel, path, sizeof path);
+    if (rc == 0 && (c.op == QNOT_C_RENAME || c.op == QNOT_C_LINK))
+        rc = make_path(rel2, path2, sizeof path2);
+
+    if (rc == 0) {
+        switch (c.op) {
+        case QNOT_C_OPEN:
+            status = c_open(j, &c, path, msg, mlen, &handle, &reply, &dlen);
+            if (status < 0)
+                rc = -status;
+            data = reply;
+            break;
+        case QNOT_C_UNLINK:
+            if ((rc = check_dir_write(path, uid, gid, true)) == 0 &&
+                (S_ISDIR((mode_t)c.mode) ? rmdir(path) : unlink(path)) != 0)
+                rc = errno;
+            break;
+        case QNOT_C_MKNOD:
+            rc = c_mknod(&c, path);
+            break;
+        case QNOT_C_READLINK: {
+            ssize_t n = 0;
+            if ((rc = check_search(path, uid, gid)) != 0)
+                break;
+            if ((n = readlink(path, ltext, sizeof ltext)) < 0)
+                rc = errno;
+            else {
+                data = ltext;
+                dlen = (size_t)n;
+            }
+            break;
+        }
+        case QNOT_C_RENAME:
+            if ((rc = check_dir_write(path, uid, gid, true)) == 0 &&
+                (rc = check_dir_write(path2, uid, gid, true)) == 0 &&
+                rename(path, path2) != 0)
+                rc = errno;
+            break;
+        case QNOT_C_LINK:
+            if ((rc = check_search(path, uid, gid)) == 0 &&
+                (rc = check_dir_write(path2, uid, gid, false)) == 0 &&
+                link(path, path2) != 0)
+                rc = errno;
+            break;
+        case QNOT_C_SYMLINK:
+            /* path2 is the link's text, not a path on this node. */
+            if ((rc = check_dir_write(path, uid, gid, false)) == 0) {
+                if (symlink(rel2, path) != 0)
+                    rc = errno;
+                else
+                    give_to(path, -1, uid, gid);
+            }
+            break;
+        default:
+            rc = ENOSYS;
+        }
+    }
+    g_log(2, "%s: %s /%s -> %s", peer, op_name(c.op), rel,
+          rc ? strerror(rc) : "ok");
+    send_reply(peer, h, handle, rc ? -rc : status, data, rc ? 0 : dlen);
+    free(reply);
+}
+
+/* ------------------------------------------------------------------ */
+/* IO and CLOSE                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Reading a directory. Several servers can have entries in one directory ("/"
+ * and /dev are the usual cases); opendir() and readdir() of the C library
+ * merge them, but a file descriptor reaches only one server. So the messages
+ * that read or rewind a directory are answered here with readdir(). The
+ * offset is the number of the entry.
+ * Returns false if the message is another one.
+ */
+static bool dir_message(struct job *j, struct handle *h,
+                        const unsigned char *body, size_t len,
+                        int32_t *status, unsigned char **reply, size_t *rlen)
+{
+    size_t rmax = j->h.status > 0 ? (size_t)j->h.status : 0, used = 0;
+    uint16_t type;
+    io_read_t r;
+    struct _io_lseek s;
+
+    if (!h->dirpath || len < sizeof type)
+        return false;
+    memcpy(&type, body, sizeof type);
+    bool read = (type == _IO_READ || type == _IO_READ64) && len >= sizeof r;
+    if (!read && (type != _IO_LSEEK || len < sizeof s))
+        return false;
+
+    pthread_mutex_lock(&h->dlock);
+    if (!h->dir)
+        h->dir = opendir(h->dirpath);
+    if (!h->dir) {
+        *status = -errno;
+    } else if (read) {
+        memcpy(&r, body, sizeof r);
+        if (r.i.nbytes < rmax)          /* nbytes_hi: 0, see client.c */
+            rmax = r.i.nbytes;
+        *reply = malloc(rmax ? rmax : 1);
+        *status = *reply ? 0 : -ENOMEM;
+        while (*reply) {
+            struct dirent *d = h->dnext ? h->dnext : readdir(h->dir);
+            h->dnext = d;
+            if (!d)
+                break;
+            size_t rec = dirent_calc_reclen(strlen(d->d_name) + 1);
+            if (used + rec > rmax) {
+                if (used == 0)
+                    *status = -EINVAL;  /* not even one fits */
+                break;
+            }
+            struct dirent *o = (struct dirent *)(*reply + used);
+            memset(o, 0, rec);
+            o->d_ino = d->d_ino;
+            o->d_offset = h->dpos++;
+            o->d_reclen = (int16_t)rec;
+            o->d_namelen = (int16_t)strlen(d->d_name);
+            memcpy(o->d_name, d->d_name, (size_t)o->d_namelen);
+            used += rec;
+            h->dnext = NULL;
+        }
+        if (*status == 0)
+            *status = (int32_t)used;
+        *rlen = used;
+    } else {
+        memcpy(&s, body, sizeof s);
+        off_t to = (off_t)s.offset;
+        if (s.whence == SEEK_CUR)
+            to += h->dpos;
+        if (s.whence == SEEK_END || to < 0) {
+            *status = -EINVAL;
+        } else {
+            if (to != h->dpos) {
+                rewinddir(h->dir);
+                h->dnext = NULL;
+                for (h->dpos = 0; h->dpos < to && readdir(h->dir); h->dpos++)
+                    ;
+            }
+            uint64_t pos = (uint64_t)h->dpos;
+            *status = 0;
+            if (rmax >= sizeof pos && (*reply = malloc(sizeof pos)) != NULL) {
+                memcpy(*reply, &pos, sizeof pos);
+                *rlen = sizeof pos;
+            }
+        }
+    }
+    pthread_mutex_unlock(&h->dlock);
+    return true;
+}
+
+/* select(), poll() and ionotify(). Sends the reply itself, see nlock. */
+static void do_notify(struct job *j, struct handle *h,
+                      const unsigned char *body, size_t len)
+{
+    size_t rmax = j->h.status > 0 ? (size_t)j->h.status : 0, rlen = 0;
+    unsigned char *msg = NULL, *reply = NULL;
+    struct _io_notify m;
+    uint32_t arm = 0;
+    int32_t status;
+
+    memcpy(&m, body, sizeof m);
+    if (h->dirpath) {                   /* can always be read */
+        io_notify_t out;
+        out.i = m;
+        out.o.zero = 0;
+        out.o.flags = notify_flags(notify_wanted(&m), m.flags);
+        rlen = sizeof out < rmax ? sizeof out : rmax;
+        send_reply(j->peer, &j->h, 0, 0, &out, rlen);
+        return;
+    }
+    if ((msg = malloc(len)) == NULL) {
+        send_reply(j->peer, &j->h, 0, -ENOMEM, NULL, 0);
+        return;
+    }
+    memcpy(msg, body, len);
+    if (notify_has_array(&m, len)) {    /* one entry, for this handle */
+        struct pollfd fd;
+        memcpy(&fd, msg + sizeof m, sizeof fd);
+        fd.fd = h->fd;
+        memcpy(msg + sizeof m, &fd, sizeof fd);
+    }
+
+    pthread_mutex_lock(&h->nlock);
+    if (notify_arms(&m)) {
+        uint32_t slot = h->id % MAX_HANDLES;
+        arm = ++g_arm[slot];
+        m.event = g_event;
+        m.event.sigev_value.sival_int =
+            (int)(slot << ARM_BITS | (arm & ARM_MASK));
+        memcpy(msg, &m, sizeof m);
+    }
+    status = send_raw(j, h->fd, h->uid, h->gid, msg, len, &reply, &rlen);
+    g_log(3, "%s: notify %u action %d flags %#x arm %u -> %d", j->peer,
+          (unsigned)j->h.handle, (int)m.action, (unsigned)m.flags,
+          (unsigned)arm, (int)status);
+    send_reply(j->peer, &j->h, arm, status, reply, status < 0 ? 0 : rlen);
+    pthread_mutex_unlock(&h->nlock);
+    free(reply);
+    free(msg);
+}
+
+/* Receives the pulses of local servers. */
+static void *notifier(void *arg)
+{
+    struct _pulse p;
+
+    (void)arg;
+    for (;;) {
+        if (MsgReceivePulse(g_notify_chid, &p, sizeof p, NULL) != 0)
+            continue;
+        uint32_t v = (uint32_t)p.value.sival_int;
+        uint32_t slot = (v & _NOTIFY_DATA_MASK) >> ARM_BITS;
+        struct handle *h = &g_handles[slot];
+
+        pthread_mutex_lock(&g_hlock);
+        bool ok = h->used && !h->closing;
+        if (ok)
+            h->refs++;
+        pthread_mutex_unlock(&g_hlock);
+        if (!ok)
+            continue;
+
+        pthread_mutex_lock(&h->nlock);
+        uint32_t last = g_arm[slot];
+        uint32_t arm = last - ((last - v) & ARM_MASK);
+        uint32_t met = notify_conditions(v & _NOTIFY_COND_MASK &
+                                         ~_NOTIFY_COND_EXTEN);
+        if ((v & _NOTIFY_COND_EXTEN) && p.code < 0)
+            met |= (uint32_t)-p.code;
+        struct qnot_hdr ev = {
+            .type = QNOT_EVENT, .req_id = arm, .handle = h->id,
+            .status = (int32_t)met,
+        };
+        /* Not from before the slot was used again. */
+        if ((int32_t)(arm - h->arm_first) > 0) {
+            g_log(3, "%s: event %u arm %u value %#x code %d", h->peer,
+                  (unsigned)h->id, (unsigned)arm, (unsigned)v, p.code);
+            send_msg(h->peer, &ev, NULL, 0);
+        }
+        pthread_mutex_unlock(&h->nlock);
+        handle_put(h, false);
+    }
+    return NULL;
+}
+
+static int notifier_start(void)
+{
+    pthread_t th;
+
+    g_notify_chid = ChannelCreate(_NTO_CHF_PRIVATE);
+    if (g_notify_chid == -1)
+        return errno;
+    int coid = ConnectAttach(0, 0, g_notify_chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1)
+        return errno;
+    SIGEV_PULSE_INT_INIT(&g_event, coid, SIGEV_PULSE_PRIO_INHERIT, SI_NOTIFY, 0);
+    g_event.sigev_notify |= SIGEV_FLAG_UPDATEABLE | SIGEV_FLAG_CODE_UPDATEABLE;
+    if (MsgRegisterEvent(&g_event, _NTO_REGEVENT_ALLOW_ANY_SERVER) == -1)
+        return errno;
+    int rc = pthread_create(&th, NULL, notifier, NULL);
+    if (rc == 0)
+        pthread_detach(th);
+    return rc;
+}
+
+static void do_io(struct job *j, const unsigned char *body, size_t len)
+{
+    unsigned char *reply = NULL;
+    size_t rlen = 0;
+    int32_t status = -EBADF;
+    uint16_t type = 0;
+    struct handle *h = handle_get(j->peer, j->h.handle);
+
+    if (len >= sizeof type)
+        memcpy(&type, body, sizeof type);
+    if (h && (type == _IO_NOTIFY || type == _IO_NOTIFY64) &&
+        len >= sizeof(struct _io_notify)) {
+        do_notify(j, h, body, len);
+        handle_put(h, false);
+        return;
+    }
+    if (h) {
+        if (!dir_message(j, h, body, len, &status, &reply, &rlen))
+            status = send_raw(j, h->fd, h->uid, h->gid, body, len, &reply, &rlen);
+        handle_put(h, false);
+    }
+    g_log(3, "%s: message %#x on %u -> %d", j->peer, (unsigned)type,
+          (unsigned)j->h.handle, (int)status);
+    send_reply(j->peer, &j->h, j->h.handle, status, reply, status < 0 ? 0 : rlen);
+    free(reply);
+}
+
+static void do_close(struct job *j)
+{
+    struct handle *h = handle_get(j->peer, j->h.handle);
+    if (h)
+        handle_put(h, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Queue and workers                                                   */
+/* ------------------------------------------------------------------ */
+
+static void execute(struct job *j)
+{
+    const unsigned char *body = j->buf + sizeof j->h;
+    size_t blen = j->len - sizeof j->h;
+
+    switch (j->h.type) {
+    case QNOT_CONNECT: do_connect(j, body, blen); break;
+    case QNOT_IO:      do_io(j, body, blen);      break;
+    case QNOT_CLOSE:   do_close(j);               break;
+    default:
+        g_log(1, "%s: unknown request type %u", j->peer, (unsigned)j->h.type);
+    }
+}
+
+static void job_free(struct job *j)
+{
+    free(j->buf);
+    free(j);
+}
+
+/* Caller holds g_jlock. */
+static void job_unlink(struct job *j)
+{
+    for (struct job **jp = &g_jobs; *jp; jp = &(*jp)->next) {
+        if (*jp == j) {
+            *jp = j->next;
+            if (!j->running)
+                g_waiting--;
+            return;
+        }
+    }
+}
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_jlock);
+    for (;;) {
+        struct job *j = g_jobs;
+        while (j && j->running)
+            j = j->next;
+        if (!j) {
+            if (g_idle >= MAX_IDLE)
+                break;
+            g_idle++;
+            pthread_cond_wait(&g_jcond, &g_jlock);
+            g_idle--;
+            continue;
+        }
+        j->running = true;
+        j->thread = pthread_self();
+        g_waiting--;
+        pthread_mutex_unlock(&g_jlock);
+
+        execute(j);
+
+        /* After this no CANCEL finds the job or this thread any more. */
+        pthread_mutex_lock(&g_jlock);
+        job_unlink(j);
+        job_free(j);
+    }
+    g_workers--;
+    pthread_mutex_unlock(&g_jlock);
+    return NULL;
+}
+
+/* Caller holds g_jlock. */
+static int worker_new(void)
+{
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, worker, NULL);
+    if (rc == 0) {
+        pthread_detach(th);
+        g_workers++;
+    }
+    return rc;
+}
+
+/*
+ * Interrupt a running job. If the signal arrives just before the thread
+ * blocks, after its last check of cancelled, it has no effect: the job then
+ * ends when the local server answers.
+ * Caller holds g_jlock.
+ */
+static void job_interrupt(struct job *j)
+{
+    j->cancelled = true;
+    pthread_kill(j->thread, CANCEL_SIG);
+}
+
+static void cancel(const char *peer, const struct qnot_hdr *h)
+{
+    struct job *j;
+    struct qnot_hdr req = { .type = QNOT_IO, .req_id = h->req_id };
+    bool answer = true;
+
+    pthread_mutex_lock(&g_jlock);
+    for (j = g_jobs; j; j = j->next)
+        if (j->h.req_id == h->req_id && j->h.type != QNOT_CLOSE &&
+            strcmp(j->peer, peer) == 0)
+            break;
+    if (j && j->running) {
+        job_interrupt(j);
+        answer = false;                 /* the worker does */
+    } else if (j) {
+        job_unlink(j);
+        req = j->h;
+        job_free(j);
+    }
+    pthread_mutex_unlock(&g_jlock);
+    if (answer)
+        send_reply(peer, &req, 0, -EINTR, NULL, 0);
+}
+
+void server_request(const char *peer, const void *buf, size_t len)
+{
+    struct qnot_hdr h;
+
+    if (len < sizeof h)
+        return;
+    memcpy(&h, buf, sizeof h);
+    if (h.type == QNOT_CANCEL) {
+        cancel(peer, &h);
+        return;
+    }
+    struct job *j = calloc(1, sizeof *j);
+    if (!j || (j->buf = malloc(len)) == NULL) {
+        free(j);
+        if (h.type != QNOT_CLOSE)
+            send_reply(peer, &h, h.handle, -ENOMEM, NULL, 0);
+        return;
+    }
+    memcpy(j->buf, buf, len);
+    j->len = len;
+    j->h = h;
+    snprintf(j->peer, sizeof j->peer, "%s", peer);
+
+    pthread_mutex_lock(&g_jlock);
+    struct job **jp = &g_jobs;
+    while (*jp)
+        jp = &(*jp)->next;
+    *jp = j;
+    g_waiting++;
+    if (g_waiting > g_idle && g_workers < MAX_WORKERS)
+        (void)worker_new();             /* failed: an existing one takes it */
+    pthread_cond_signal(&g_jcond);
+    pthread_mutex_unlock(&g_jlock);
+}
+
+void server_peer_down(const char *peer)
+{
+    /* First the requests, so that none of them opens something new. */
+    pthread_mutex_lock(&g_jlock);
+    for (struct job *j = g_jobs, *next; j; j = next) {
+        next = j->next;
+        if (strcmp(j->peer, peer) != 0)
+            continue;
+        if (j->running) {
+            job_interrupt(j);
+        } else {
+            job_unlink(j);
+            job_free(j);
+        }
+    }
+    pthread_mutex_unlock(&g_jlock);
+
+    pthread_mutex_lock(&g_hlock);
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        struct handle *h = &g_handles[i];
+        if (!h->used || strcmp(h->peer, peer) != 0)
+            continue;
+        h->closing = true;              /* handle_put() closes it if in use */
+        if (h->refs == 0)
+            close(handle_release(h));
+    }
+    pthread_mutex_unlock(&g_hlock);
+}
+
+void server_set_transport(const struct qnot_transport *t, void *ctx)
+{
+    pthread_mutex_lock(&g_tlock);
+    g_t = t;
+    g_tctx = ctx;
+    pthread_mutex_unlock(&g_tlock);
+}
+
+int server_start(void (*log)(int level, const char *fmt, ...))
+{
+    struct sigaction sa;
+    int rc = 0;
+
+    g_log = log;
+    umask(0);               /* modes arrive with the client's umask applied */
+    g_hcount = (uint32_t)time(NULL) % (UINT32_MAX / MAX_HANDLES / 2);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_cancel;
+    if (sigaction(CANCEL_SIG, &sa, NULL) != 0)
+        return errno;
+    if ((rc = notifier_start()) != 0)
+        return rc;
+    pthread_mutex_lock(&g_jlock);
+    for (int i = 0; i < MAX_IDLE && rc == 0; i++)
+        rc = worker_new();
+    pthread_mutex_unlock(&g_jlock);
+    return rc;
+}

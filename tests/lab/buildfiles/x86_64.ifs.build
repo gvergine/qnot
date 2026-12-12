@@ -1,0 +1,210 @@
+###############################################################################
+#
+# Example image for qnot: network, qnotd, a shell and an optional disk
+#
+# Target: QEMU x86_64 PC (qemu-system-x86_64 -machine q35 -cpu max)
+#
+# Devices are virtio over PCI (q35 has no virtio-mmio):
+#   config:   -drive file=config.qnx6fs,if=none,format=raw,readonly=on,id=cfg
+#             -device virtio-blk-pci,drive=cfg
+#   network:  -netdev user,id=net0 -device virtio-net-pci,netdev=net0
+#
+# The first virtio disk (/dev/hd0), if present, is mounted read-only on /config.
+# vtnet0 is found on the PCI bus. /usr/bin/setup_network.sh sets it to
+# 10.0.0.<N>/24, where N is the last digit of its MAC address (node<N>): give
+# each node its own MAC with -device virtio-net-pci,...,mac=52:54:00:00:00:0<N>.
+#
+# Build it from the root of qnot, after "cmake --install":
+#   mkifs -r install tests/lab/buildfiles/x86_64.ifs.build x86_64.ifs
+# tests/lab/run_x86.sh starts a node with it.
+#
+###############################################################################
+
+# QEMU loads a multiboot '-kernel' image
+[virtual=x86_64,multiboot] boot = {
+    # Generic x86 startup; -D sends its debug output to COM1 (8250 at 0x3f8)
+    startup-x86 -v -D 8250.3f8.115200
+    PATH=/proc/boot
+    LD_LIBRARY_PATH=/proc/boot
+    procnto-smp-instr
+}
+
+[+script] startup-script = {
+    display_msg Welcome to QNX OS 8.0! 
+    # These env variables get inherited by all programs which follow
+    SYSNAME=nto
+    TERM=qansi
+    PATH=/proc/boot:/usr/sbin
+    LD_LIBRARY_PATH=/proc/boot:/usr/lib:/lib/dll
+    # 16550 UART COM1: I/O port 0x3f8, IRQ 4
+    devc-ser8250 -e -b115200 0x3f8,4 &
+    reopen /dev/ser1
+
+    # System logger: io-sock and the drivers log through it
+    slogger2 &
+    waitfor /dev/slog2 5
+    # Pipe manager, for shell pipelines
+    pipe &
+    waitfor /dev/pipe 5
+    # Entropy source: io-sock needs /dev/random
+    random &
+    waitfor /dev/random 5
+
+    # PCI server: the BIOS has already configured the bus
+    PCI_HW_MODULE=/lib/dll/pci/pci_hw-Intel_x86.so
+    PCI_BKWD_COMPAT_MODULE=/lib/dll/pci/pci_bkwd_compat.so
+    pci-server &
+    waitfor /dev/pci 10
+
+    # inotify, used by tail -f. Must run before the disk driver, which connects to
+    # it. Works on disk filesystems, not in /tmp (/dev/shmem)
+    fsevmgr &
+    waitfor /dev/fsnotify 5
+
+    # Configuration disk: first virtio-blk device, mounted read-only on /config
+    display_msg Mounting configuration disk...
+    devb-virtio &
+    ksh -c "if waitfor /dev/hd0 5 2>/dev/null; then mount -t qnx6 -r /dev/hd0 /config && echo /config mounted; else echo no configuration disk; fi"
+
+    /usr/bin/setup_network.sh
+
+    # qnot: /net lists the other nodes (logs peers on the console)
+    /usr/sbin/qnotd -o if=vtnet0 &
+
+    [+session] /bin/sh &
+}
+
+# shared libraries
+/usr/lib/ldqnx-64.so.2=ldqnx-64.so.2
+libc.so
+libcam.so.2
+libcrypto.so.3
+libexpat.so.2
+libfsnotify.so.1
+libgcc_s.so.1
+libjail.so.1
+libm.so
+libpci.so.3.0
+libqcrypto.so.1.0
+libqh.so.1
+libsecpol.so.1
+libslog2.so.1
+libslog2parse.so.1
+libsocket.so.4
+libtracelog.so.1
+libxo.so.0
+libz.so
+
+# DLLs: block devices, filesystem, networking
+/lib/dll/cam-disk.so=cam-disk.so
+/lib/dll/devs-vtnet_pci.so=devs-vtnet_pci.so
+/lib/dll/fs-qnx6.so=fs-qnx6.so
+/lib/dll/io-blk.so=io-blk.so
+/lib/dll/mods-pci.so=mods-pci.so
+/lib/dll/qcrypto-openssl-3.so=qcrypto-openssl-3.so
+
+# PCI server modules
+/lib/dll/pci/pci_hw-Intel_x86.so=pci/pci_hw-Intel_x86.so
+/lib/dll/pci/pci_bkwd_compat.so=pci/pci_bkwd_compat.so
+/lib/dll/pci/pci_cap-0x01.so=pci/pci_cap-0x01.so
+/lib/dll/pci/pci_cap-0x04.so=pci/pci_cap-0x04.so
+/lib/dll/pci/pci_cap-0x05.so=pci/pci_cap-0x05.so
+/lib/dll/pci/pci_cap-0x07.so=pci/pci_cap-0x07.so
+/lib/dll/pci/pci_cap-0x09-ffffffff.so=pci/pci_cap-0x09-ffffffff.so
+/lib/dll/pci/pci_cap-0x0d.so=pci/pci_cap-0x0d.so
+/lib/dll/pci/pci_cap-0x10.so=pci/pci_cap-0x10.so
+/lib/dll/pci/pci_cap-0x10-16c3abcd.so=pci/pci_cap-0x10-16c3abcd.so
+/lib/dll/pci/pci_cap-0x10-19570400.so=pci/pci_cap-0x10-19570400.so
+/lib/dll/pci/pci_cap-0x11.so=pci/pci_cap-0x11.so
+/lib/dll/pci/pci_cap-0x11-ffffffff.so=pci/pci_cap-0x11-ffffffff.so
+/lib/dll/pci/pci_cap-0x12.so=pci/pci_cap-0x12.so
+/lib/dll/pci/pci_cap-0x13.so=pci/pci_cap-0x13.so
+
+# tools
+ksh
+mount
+pidin
+shutdown
+toybox
+umount
+waitfor
+
+# networking tools
+arp
+if_up
+ifconfig
+netstat
+ping
+route
+sysctl
+traceroute
+hostname
+
+# drivers
+devb-virtio
+devc-ser8250
+fsevmgr
+io-sock
+pci-server
+pipe
+random
+slog2info
+slogger2
+
+# crypto provider for random (/dev/random), which io-sock needs
+[uid=0 gid=0 perms=0444] /etc/qcrypto.conf = {
+openssl-3 tags=*
+}
+
+# links
+[type=link] /bin/sh=/proc/boot/ksh
+[type=link] /tmp=/dev/shmem
+[type=link] cat=toybox
+[type=link] chmod=toybox
+[type=link] dd=toybox
+[type=link] echo=toybox
+[type=link] grep=toybox 
+[type=link] ln=toybox
+[type=link] head=toybox
+[type=link] ls=toybox
+[type=link] mkdir=toybox
+[type=link] rm=toybox
+[type=link] sleep=toybox
+[type=link] tail=toybox
+[type=link] uname=toybox
+
+# qnot (started above, after the network)
+[perms=0755] /usr/sbin/qnotd=qnotd
+/lib/dll/qnot-tcp.so=qnot-tcp.so
+# test resource manager, not started: qnot-testrm &
+[perms=0755] /usr/sbin/qnot-testrm=qnot-testrm
+# demo
+[perms=0755] /usr/sbin/snowball.sh=snowball.sh
+
+[perms=0755] /usr/bin/setup_network.sh = {
+#!/bin/sh
+# Start networking, then name the node and set its address from the last
+# digit of vtnet0's MAC address: ...:0N -> hostname nodeN, 10.0.0.N/24.
+# (No indentation in this file: "#!/bin/sh" must be the first characters.)
+
+# io-sock with the virtio-net PCI driver
+io-sock -m pci -d vtnet_pci &
+waitfor /dev/socket 10
+
+# /dev/socket appears as soon as io-sock is up, but the driver attaches
+# vtnet0 a little later: wait until it is present (if_up default: 5 s).
+if_up -p vtnet0 || exit 1
+
+set -- $(ifconfig vtnet0 | grep ether); mac=$2
+last_digit_mac=$\{mac#$\{mac%?\}\}
+case $last_digit_mac in
+[1-9]) ;;
+*)  echo "setup_network: MAC '$mac' must end in 1-9" >&2
+    exit 1 ;;
+esac
+node_name=node$last_digit_mac
+
+echo "Setting up network for $node_name..."
+hostname $node_name
+ifconfig vtnet0 10.0.0.$last_digit_mac/24 up
+}

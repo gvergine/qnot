@@ -1,0 +1,587 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * qnot-check: checks files, FIFOs and devices on other nodes. It uses only
+ * calls of the C library, so each check can also be run on local paths, to
+ * compare.
+ *
+ *   files <dir> <dir2>   create, read, change and remove files in dir; move a
+ *                        file to dir2, which is on another node
+ *   notify <dir>         select(), poll() and ionotify() on FIFOs in dir
+ *   mixed <dir>...       one poll() on a FIFO in each directory
+ *   leak <dir> <n>       n polls that fire, time out or are closed
+ *   echo <dir> <id>      answers "pingpong" with the same id, until stopped
+ *   pingpong <dir> <id> <n>  n round trips; each waits in poll()
+ *   wait <path> <s>      poll() on path, read it when ready, until s seconds
+ *                        pass without input or the read fails
+ *   snowball <id>        rolls a 1 MiB file over all nodes in /net and back,
+ *                        until stopped; prints a SNOW line every 5 s
+ *
+ * Prints "pass: ..." or "FAIL: ..." per check. Exits with 0 if all pass.
+ */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <sys/iomsg.h>
+#include <sys/neutrino.h>
+#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+static int g_failed;
+
+static bool check(bool ok, const char *fmt, ...)
+{
+    int err = errno;
+    char what[300];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(what, sizeof what, fmt, ap);
+    va_end(ap);
+    if (ok) {
+        printf("pass: %s\n", what);
+    } else {
+        printf("FAIL: %s (errno: %s)\n", what, strerror(err));
+        g_failed = 1;
+    }
+    errno = 0;
+    return ok;
+}
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static const char *join(char *out, const char *dir, const char *name)
+{
+    if (snprintf(out, PATH_MAX, "%s/%s", dir, name) >= PATH_MAX) {
+        fprintf(stderr, "path too long\n");
+        exit(2);
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Unlike some cp programs, reports every error. Returns an errno value. */
+static int copy(const char *from, const char *to)
+{
+    static char buf[65536];
+    ssize_t r = 0, w;
+    int err = 0;
+    int in = open(from, O_RDONLY);
+    if (in < 0)
+        return errno;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) {
+        err = errno;
+        close(in);
+        return err;
+    }
+    while (!err && (r = read(in, buf, sizeof buf)) > 0) {
+        for (ssize_t done = 0; done < r && !err; done += w) {
+            w = write(out, buf + done, (size_t)(r - done));
+            if (w <= 0) {
+                err = w < 0 ? errno : EIO;
+                break;
+            }
+        }
+    }
+    if (!err && r < 0)
+        err = errno;
+    close(in);
+    if (close(out) != 0 && !err)
+        err = errno;
+    return err;
+}
+
+static int put(const char *path, const char *data, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644), err = 0;
+    if (fd < 0)
+        return errno;
+    for (size_t done = 0; done < len && !err;) {
+        ssize_t w = write(fd, data + done, len - done);
+        if (w <= 0)
+            err = w < 0 ? errno : EIO;
+        else
+            done += (size_t)w;
+    }
+    if (close(fd) != 0 && !err)
+        err = errno;
+    return err;
+}
+
+/* Does the file hold exactly this? */
+static bool holds(const char *path, const char *data, size_t len)
+{
+    static char buf[65536];
+    size_t done = 0;
+    ssize_t r;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    while ((r = read(fd, buf, sizeof buf)) > 0) {
+        if (done + (size_t)r > len || memcmp(buf, data + done, (size_t)r) != 0)
+            break;
+        done += (size_t)r;
+    }
+    close(fd);
+    return r == 0 && done == len;
+}
+
+static int cmd_files(const char *dir, const char *dir2)
+{
+    static char big[3 << 20];
+    char d[PATH_MAX], f[PATH_MAX], g[PATH_MAX], other[PATH_MAX], cwd[PATH_MAX];
+    char text[16] = "";
+    struct stat st, st2;
+
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (char)(i * 7 + (i >> 8));
+    join(d, dir, "check");
+    join(f, d, "file");
+    join(g, d, "other");
+    join(other, dir2, "check_moved");
+
+    check(mkdir(d, 0755) == 0, "mkdir");
+    check(put(f, "one\n", 4) == 0 && holds(f, "one\n", 4), "write and read");
+    int fd = open(f, O_WRONLY | O_APPEND);
+    check(fd >= 0 && write(fd, "two\n", 4) == 4 && close(fd) == 0 &&
+          holds(f, "one\ntwo\n", 8), "append");
+    fd = open(f, O_RDONLY);
+    check(pread(fd, text, 3, 4) == 3 && memcmp(text, "two", 3) == 0 &&
+          lseek(fd, 0, SEEK_CUR) == 0, "pread");
+    close(fd);
+    check(put(g, big, sizeof big) == 0 && holds(g, big, sizeof big),
+          "3 MiB, more than one message");
+    check(chmod(f, 0600) == 0 && stat(f, &st) == 0 &&
+          (st.st_mode & 0777) == 0600 && st.st_size == 8, "chmod and stat");
+    check(truncate(f, 3) == 0 && holds(f, "one", 3), "truncate");
+    check(rename(f, g) == 0 && holds(g, "one", 3) && access(f, F_OK) == -1 &&
+          errno == ENOENT, "rename over a file");
+    check(link(g, f) == 0 && stat(f, &st) == 0 && st.st_nlink == 2, "link");
+    check(unlink(f) == 0 && symlink("other", f) == 0 &&
+          readlink(f, text, sizeof text) == 5 && holds(f, "one", 3),
+          "symbolic link");
+    check(getcwd(cwd, sizeof cwd) && chdir(d) == 0 && holds("other", "one", 3) &&
+          chdir(cwd) == 0, "working directory");
+
+    int n = 0;
+    DIR *dp = opendir(d);
+    for (struct dirent *e; dp && (e = readdir(dp)) != NULL;)
+        n += strcmp(e->d_name, "file") == 0 || strcmp(e->d_name, "other") == 0;
+    if (dp)
+        closedir(dp);
+    check(n == 2, "directory lists both names");
+
+    check(rename(g, other) == -1 && errno == EXDEV, "rename to another node: EXDEV");
+    check(copy(g, other) == 0 && holds(other, "one", 3), "copy to another node");
+    check(stat(g, &st) == 0 && stat(other, &st2) == 0 && st.st_dev != st2.st_dev,
+          "st_dev differs between nodes");
+    check(rmdir(d) == -1 && (errno == ENOTEMPTY || errno == EEXIST),
+          "rmdir of a directory in use fails");
+    check(open(d, O_WRONLY) == -1 && errno == EISDIR, "writing a directory: EISDIR");
+    check(unlink(f) == 0 && unlink(g) == 0 && unlink(other) == 0 && rmdir(d) == 0 &&
+          stat(d, &st) == -1 && errno == ENOENT, "remove");
+    return g_failed;
+}
+
+/* ------------------------------------------------------------------ */
+/* select(), poll(), ionotify()                                        */
+/* ------------------------------------------------------------------ */
+
+/* An empty FIFO that never reports end of file. */
+static int open_fifo(const char *dir, const char *name)
+{
+    char path[PATH_MAX];
+    join(path, dir, name);
+    if (mkfifo(path, 0666) != 0 && errno != EEXIST)
+        return -1;
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    char buf[256];
+    while (fd >= 0 && read(fd, buf, sizeof buf) > 0)
+        ;
+    return fd;
+}
+
+/* A child that writes one byte after some time. */
+static void write_after(int fd, unsigned ms)
+{
+    if (fork() == 0) {
+        usleep(ms * 1000);
+        _exit(write(fd, "x", 1) == 1 ? 0 : 1);
+    }
+}
+
+static int poll_in(int fd, int ms)
+{
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int rc = poll(&p, 1, ms);
+    return rc == 1 && !(p.revents & POLLIN) ? -1 : rc;
+}
+
+static void on_alarm(int sig)
+{
+    (void)sig;
+}
+
+/* ionotify() with every action: the result without and with data, and how
+ * many pulses three writes cause. */
+static void check_actions(int fd)
+{
+    static const struct {
+        const char *name;
+        int         action, empty, error, pulses, full;
+    } t[] = {
+        { "TRANARM", _NOTIFY_ACTION_TRANARM, 0, 0, 1, 0 },
+        { "CONDARM", _NOTIFY_ACTION_CONDARM, -1, EAGAIN, 1, (int)_NOTIFY_COND_INPUT },
+        { "POLL", _NOTIFY_ACTION_POLL, 0, 0, 0, (int)_NOTIFY_COND_INPUT },
+        { "POLLARM", _NOTIFY_ACTION_POLLARM, 0, 0, 1, (int)_NOTIFY_COND_INPUT },
+        { "EDGEARM", _NOTIFY_ACTION_EDGEARM, 0, 0, 1, (int)_NOTIFY_COND_INPUT },
+    };
+    int chid = ChannelCreate(_NTO_CHF_PRIVATE);
+    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    char c;
+
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        struct sigevent ev;
+        struct _pulse p;
+        int pulses = 0;
+
+        SIGEV_PULSE_INT_INIT(&ev, coid, SIGEV_PULSE_PRIO_INHERIT, 5, 42);
+        MsgRegisterEvent(&ev, fd);
+        errno = 0;
+        int empty = ionotify(fd, t[i].action, (int)_NOTIFY_COND_INPUT, &ev);
+        int error = empty == -1 ? errno : 0;
+        for (int k = 0; k < 3; k++) {
+            uint64_t ns = 100000000;
+            (void)write(fd, "x", 1);
+            TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &ns, NULL);
+            if (MsgReceivePulse(chid, &p, sizeof p, NULL) == 0 && p.code == 5 &&
+                p.value.sival_int == 42)
+                pulses++;
+            (void)read(fd, &c, 1);
+        }
+        (void)write(fd, "x", 1);
+        int full = ionotify(fd, t[i].action, (int)_NOTIFY_COND_INPUT, &ev);
+        (void)read(fd, &c, 1);
+        check(empty == t[i].empty && error == t[i].error && full == t[i].full &&
+              pulses == t[i].pulses, "ionotify %s: %#x %d, %d pulses, %#x",
+              t[i].name, (unsigned)empty, error, pulses, (unsigned)full);
+        /* Disarm: TRANARM may still wait. */
+        SIGEV_NONE_INIT(&ev);
+        (void)ionotify(fd, _NOTIFY_ACTION_POLL, (int)_NOTIFY_COND_INPUT, &ev);
+    }
+    ConnectDetach(coid);
+    ChannelDestroy(chid);
+}
+
+static int cmd_notify(const char *dir)
+{
+    int fd = open_fifo(dir, "notify");
+    char c;
+
+    if (!check(fd >= 0, "mkfifo and open"))
+        return 1;
+
+    double t = now();
+    int rc = poll_in(fd, 500);
+    t = now() - t;
+    check(rc == 0 && t > 0.49 && t < 0.8, "poll times out after 0.5 s: %.3f s", t);
+
+    write_after(fd, 300);
+    t = now();
+    rc = poll_in(fd, 3000);
+    t = now() - t;
+    check(rc == 1 && read(fd, &c, 1) == 1 && t > 0.29 && t < 0.8,
+          "poll wakes after 0.3 s: %.3f s", t);
+    wait(NULL);
+
+    fd_set set;
+    struct timeval tv = { .tv_sec = 3 };
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    write_after(fd, 300);
+    t = now();
+    rc = select(fd + 1, &set, NULL, NULL, &tv);
+    t = now() - t;
+    check(rc == 1 && FD_ISSET(fd, &set) && read(fd, &c, 1) == 1 && t < 0.8,
+          "select wakes after 0.3 s: %.3f s", t);
+    wait(NULL);
+
+    struct sigaction sa = { .sa_handler = on_alarm };
+    struct itimerval it = { .it_value = { .tv_usec = 300000 } };
+    sigaction(SIGALRM, &sa, NULL);
+    setitimer(ITIMER_REAL, &it, NULL);
+    t = now();
+    rc = poll_in(fd, 3000);
+    int err = errno;
+    t = now() - t;
+    check(rc == -1 && err == EINTR && t < 0.8, "a signal ends poll: %.3f s", t);
+
+    /* Two processes wait on the same open file. Nobody reads before both
+     * are awake. */
+    for (int i = 0; i < 2; i++) {
+        if (fork() == 0) {
+            usleep((unsigned)i * 50000);
+            _exit(poll_in(fd, 3000) == 1 ? 0 : 1);
+        }
+    }
+    usleep(300000);
+    (void)write(fd, "x", 1);
+    int ok = 0, status;
+    while (wait(&status) > 0)
+        ok += status == 0;
+    check(ok == 2, "both processes that share an open file wake");
+    (void)read(fd, &c, 1);
+
+    check_actions(fd);
+    close(fd);
+    return g_failed;
+}
+
+static int cmd_mixed(int n, char **dirs)
+{
+    struct pollfd p[8];
+    char c;
+
+    if (n > 8)
+        return 2;
+    for (int i = 0; i < n; i++) {
+        p[i] = (struct pollfd){ .fd = open_fifo(dirs[i], "mixed"), .events = POLLIN };
+        if (!check(p[i].fd >= 0, "open a FIFO in %s", dirs[i]))
+            return 1;
+    }
+    check(poll(p, (nfds_t)n, 200) == 0, "nothing ready");
+    for (int i = 0; i < n; i++) {
+        write_after(p[i].fd, 200);
+        double t = now();
+        int rc = poll(p, (nfds_t)n, 3000);
+        t = now() - t;
+        bool only = true;
+        for (int k = 0; k < n; k++)
+            only = only && (p[k].revents != 0) == (k == i);
+        check(rc == 1 && only && t < 0.8 && read(p[i].fd, &c, 1) == 1,
+              "%s wakes the poll: %.3f s", dirs[i], t);
+        wait(NULL);
+    }
+    return g_failed;
+}
+
+static int cmd_leak(const char *dir, int n)
+{
+    char path[PATH_MAX], c;
+    int bad = 0, fd = open_fifo(dir, "leak");
+
+    if (fd < 0)
+        return !check(false, "open a FIFO in %s", dir);
+    join(path, dir, "leak");
+    for (int i = 0; i < n; i++) {
+        if (i % 3 == 0) {                       /* times out, stays armed */
+            bad += poll_in(fd, 1) != 0;
+        } else if (i % 3 == 1) {                /* ready */
+            bad += write(fd, "x", 1) != 1 || poll_in(fd, 5000) != 1 ||
+                   read(fd, &c, 1) != 1;
+        } else {                                /* closed while armed */
+            int other = open(path, O_RDWR | O_NONBLOCK);
+            bad += other < 0 || poll_in(other, 1) != 0;
+            close(other);
+        }
+    }
+    check(bad == 0, "%d polls, %d wrong", n, bad);
+    return g_failed;
+}
+
+static int open_pair(const char *dir, const char *id, int *ping, int *pong)
+{
+    char name[64];
+    snprintf(name, sizeof name, "ping%s", id);
+    *ping = open_fifo(dir, name);
+    snprintf(name, sizeof name, "pong%s", id);
+    *pong = open_fifo(dir, name);
+    return *ping >= 0 && *pong >= 0;
+}
+
+static _Noreturn void cmd_echo(const char *dir, const char *id)
+{
+    int ping, pong;
+    char c;
+
+    if (!open_pair(dir, id, &ping, &pong)) {
+        check(false, "open FIFOs in %s", dir);
+        exit(1);
+    }
+    for (;;)
+        if (poll_in(ping, -1) == 1 && read(ping, &c, 1) == 1)
+            (void)write(pong, &c, 1);
+}
+
+static int cmd_pingpong(const char *dir, const char *id, int n)
+{
+    int ping, pong, i;
+    double start = now(), longest = 0;
+    char c;
+
+    if (!open_pair(dir, id, &ping, &pong))
+        return !check(false, "open FIFOs in %s", dir);
+    for (i = 0; i < n; i++) {
+        double t = now();
+        if (write(ping, "x", 1) != 1 || poll_in(pong, 5000) != 1 ||
+            read(pong, &c, 1) != 1)
+            break;
+        t = now() - t;
+        if (t > longest)
+            longest = t;
+    }
+    check(i == n, "%d of %d round trips: mean %.3f ms, longest %.3f ms", i, n,
+          (now() - start) / (i ? i : 1) * 1e3, longest * 1e3);
+    return g_failed;
+}
+
+static int cmd_wait(const char *path, int seconds)
+{
+    char buf[256];
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+
+    if (fd < 0)
+        return !check(false, "open %s", path);
+    printf("waiting\n");
+    for (;;) {
+        double t = now();
+        int rc = poll_in(fd, seconds * 1000);
+        t = now() - t;
+        if (rc <= 0) {
+            printf("poll returned %d after %.2f s\n", rc, t);
+            return rc < 0;
+        }
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        if (n < 0) {
+            printf("ready after %.2f s, read: errno %d\n", t, errno);
+            return 1;
+        }
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+            n--;
+        buf[n] = '\0';
+        printf("ready after %.2f s, read: '%s'\n", t, buf);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Snowball                                                            */
+/* ------------------------------------------------------------------ */
+
+#define BALL   (1 << 20)
+#define NODES  16
+
+static int list_nodes(char names[NODES][256])
+{
+    int n = 0;
+    DIR *d = opendir("/net");
+    for (struct dirent *e; d && n < NODES && (e = readdir(d)) != NULL;)
+        if (e->d_name[0] != '.')
+            snprintf(names[n++], sizeof names[0], "%s", e->d_name);
+    if (d)
+        closedir(d);
+    return n;
+}
+
+static _Noreturn void cmd_snowball(const char *id)
+{
+    static char ball[BALL], names[NODES][256];
+    char from[PATH_MAX], to[PATH_MAX];
+    unsigned laps = 0, copies = 0, failed = 0, bad = 0, other = 0;
+    double longest = 0, report = now();
+
+    srand((unsigned)time(NULL) ^ (unsigned)getpid() ^ (unsigned)atoi(id) << 16);
+    for (;;) {
+        int n = list_nodes(names), start = rand(), err;
+        if (n < 2) {                            /* alone */
+            usleep(200000);
+            continue;
+        }
+        for (size_t i = 0; i < BALL; i++)
+            ball[i] = (char)(rand() >> 4);
+        snprintf(from, sizeof from, "/tmp/ball%s", id);
+        err = put(from, ball, BALL);
+        /* To every node in turn, then back to this one. */
+        for (int i = 0; i <= n && !err; i++) {
+            if (i < n)
+                snprintf(to, sizeof to, "/net/%s/tmp/ball%s_%d",
+                         names[(unsigned)(start + i) % (unsigned)n], id, i);
+            else
+                snprintf(to, sizeof to, "/tmp/back%s", id);
+            double t = now();
+            err = copy(from, to);
+            t = now() - t;
+            if (t > longest)
+                longest = t;
+            copies++;
+            unlink(from);
+            strcpy(from, to);
+        }
+        if (err) {
+            failed++;
+            /* ENOENT: the node restarted, and its /tmp is empty. */
+            other += err != EHOSTDOWN && err != ENOENT;
+            usleep(200000);
+        } else {
+            laps++;
+            bad += !holds(to, ball, BALL);
+        }
+        if (now() - report > 5) {
+            report = now();
+            printf("SNOW laps %u copies %u failed %u corrupted %u othererror %u "
+                   "longest %.1f\n", laps, copies, failed, bad, other, longest);
+        }
+    }
+}
+
+int main(int argc, char **argv)
+{
+    const char *cmd = argc > 1 ? argv[1] : "";
+
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+    if (strcmp(cmd, "files") == 0 && argc == 4)
+        return cmd_files(argv[2], argv[3]);
+    if (strcmp(cmd, "notify") == 0 && argc == 3)
+        return cmd_notify(argv[2]);
+    if (strcmp(cmd, "mixed") == 0 && argc > 2)
+        return cmd_mixed(argc - 2, argv + 2);
+    if (strcmp(cmd, "leak") == 0 && argc == 4)
+        return cmd_leak(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "echo") == 0 && argc == 4)
+        cmd_echo(argv[2], argv[3]);
+    if (strcmp(cmd, "pingpong") == 0 && argc == 5)
+        return cmd_pingpong(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "wait") == 0 && argc == 4)
+        return cmd_wait(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "snowball") == 0 && argc == 3)
+        cmd_snowball(argv[2]);
+    fprintf(stderr, "usage: qnot-check files <dir> <dir on another node>\n"
+                    "       qnot-check notify <dir>\n"
+                    "       qnot-check mixed <dir>...\n"
+                    "       qnot-check leak <dir> <n>\n"
+                    "       qnot-check echo <dir> <id>\n"
+                    "       qnot-check pingpong <dir> <id> <n>\n"
+                    "       qnot-check wait <path> <seconds>\n"
+                    "       qnot-check snowball <id>\n");
+    return 2;
+}
