@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(qnot VERSION 0.3.0 LANGUAGES C)
+project(qnot VERSION 0.3.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -67,6 +67,11 @@ add_executable(qnot-check tests/qnx/qnot_check.c tests/qnx/qnot_equal.c)
 target_link_libraries(qnot-check PRIVATE socket)
 target_include_directories(qnot-check PRIVATE src)
 install(TARGETS qnot-check RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Makes memory allocations fail, used by tests/lab with LD_PRELOAD.
+add_library(qnot-nomem MODULE tests/qnx/qnot_nomem.c)
+set_target_properties(qnot-nomem PROPERTIES PREFIX "")
+install(TARGETS qnot-nomem LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 # Demo.
 install(PROGRAMS tests/qnx/snowball.sh DESTINATION ${CMAKE_INSTALL_BINDIR})

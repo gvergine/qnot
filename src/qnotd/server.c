@@ -75,7 +75,7 @@
 struct handle {
     bool     used;
     bool     closing;               /* close when refs drops to 0 */
-    bool     close_asked;           /* a CLOSE is waiting or running */
+    struct job *close;              /* for the CLOSE; NULL: it is asked for */
     unsigned refs;                  /* requests using fd now */
     uint32_t id;
     int      fd;
@@ -426,6 +426,13 @@ static void give_to(const char *path, int fd, uid_t uid, gid_t gid)
 static int handle_new(const char *peer, int fd, uid_t uid, gid_t gid,
                       char *dirpath, uint32_t *out)
 {
+    /* Now, so that a lack of memory never keeps a file open. */
+    struct job *j = calloc(1, sizeof *j);
+    if (!j)
+        return ENOMEM;
+    j->h.type = QNOT_CLOSE;
+    snprintf(j->peer, sizeof j->peer, "%s", peer);
+
     pthread_mutex_lock(&g_hlock);
     for (uint32_t i = 0; i < MAX_HANDLES; i++) {
         struct handle *h = &g_handles[i];
@@ -435,7 +442,9 @@ static int handle_new(const char *peer, int fd, uid_t uid, gid_t gid,
             g_hcount = 1;                                 /* id 0 is never used */
         *h = (struct handle){ .used = true, .fd = fd, .uid = uid, .gid = gid,
                               .id = g_hcount * MAX_HANDLES + i,
-                              .dirpath = dirpath, .arm_first = g_arm[i] };
+                              .dirpath = dirpath, .arm_first = g_arm[i],
+                              .close = j };
+        j->h.handle = h->id;
         pthread_mutex_init(&h->nlock, NULL);
         if (dirpath)
             pthread_mutex_init(&h->dlock, NULL);
@@ -445,6 +454,7 @@ static int handle_new(const char *peer, int fd, uid_t uid, gid_t gid,
         return 0;
     }
     pthread_mutex_unlock(&g_hlock);
+    free(j);
     return EMFILE;
 }
 
@@ -498,6 +508,7 @@ static void handle_put(struct handle *h, bool closing)
             pthread_mutex_destroy(&h->dlock);
         pthread_mutex_destroy(&h->nlock);
         free(h->dirpath);
+        free(h->close);
         h->used = false;
     }
     pthread_mutex_unlock(&g_hlock);
@@ -918,6 +929,9 @@ static bool dir_message(struct job *j, struct handle *h,
             to += h->dpos;
         if (s.whence == SEEK_END || to < 0) {
             *status = -EINVAL;
+        } else if (rmax >= sizeof(uint64_t) &&
+                   (*reply = malloc(sizeof(uint64_t))) == NULL) {
+            *status = -ENOMEM;
         } else {
             if (to != h->dpos) {
                 rewinddir(h->dir);
@@ -927,7 +941,7 @@ static bool dir_message(struct job *j, struct handle *h,
             }
             uint64_t pos = (uint64_t)h->dpos;
             *status = 0;
-            if (rmax >= sizeof pos && (*reply = malloc(sizeof pos)) != NULL) {
+            if (*reply) {
                 memcpy(*reply, &pos, sizeof pos);
                 *rlen = sizeof pos;
             }
@@ -1342,17 +1356,20 @@ static bool cancel(const char *peer, const struct qnot_hdr *h)
     return ok;
 }
 
-/* A CLOSE is never refused. One per open file is enough, which bounds them. */
-static bool close_wanted(const char *peer, uint32_t id)
+/* The job that closes a file. NULL if there is no such file, or if its CLOSE is
+ * already waiting or running. */
+static struct job *close_job(const char *peer, uint32_t id)
 {
     struct handle *h = &g_handles[id % MAX_HANDLES];
+    struct job *j = NULL;
+
     pthread_mutex_lock(&g_hlock);
-    bool ok = h->used && !h->closing && !h->close_asked && h->id == id &&
-              strcmp(h->peer, peer) == 0;
-    if (ok)
-        h->close_asked = true;
+    if (h->used && !h->closing && h->id == id && strcmp(h->peer, peer) == 0) {
+        j = h->close;
+        h->close = NULL;
+    }
     pthread_mutex_unlock(&g_hlock);
-    return ok;
+    return j;
 }
 
 /* The error for a request that is refused. EAGAIN would tell the client of an
@@ -1406,10 +1423,12 @@ bool server_request(const char *peer, const void *buf, size_t len)
     memcpy(&h, buf, sizeof h);
     if (h.type == QNOT_CANCEL)
         return cancel(peer, &h);
-    if (h.type == QNOT_CLOSE && !close_wanted(peer, h.handle))
-        return true;
 
-    struct job *j = job_new(peer, buf, len);
+    /* A CLOSE is never refused. One per open file is enough, which bounds them. */
+    struct job *j = h.type == QNOT_CLOSE ? close_job(peer, h.handle)
+                                         : job_new(peer, buf, len);
+    if (!j && h.type == QNOT_CLOSE)
+        return true;
 
     pthread_mutex_lock(&g_jlock);
     struct load *l = h.type == QNOT_CLOSE ? NULL : load_of(peer);
@@ -1418,9 +1437,8 @@ bool server_request(const char *peer, const void *buf, size_t len)
         (!l || l->jobs >= PEER_JOBS || l->bytes + len > PEER_BYTES))
         err = refusal(&h, buf, len);
     if (g_stopping || err) {
-        /* Without memory for a CLOSE the file would stay open. */
         if (!g_stopping)
-            ok = h.type != QNOT_CLOSE && answer(peer, &h, err);
+            ok = answer(peer, &h, err);
         if (j)
             job_free(j);
     } else {
@@ -1468,22 +1486,15 @@ void server_peer_down(const char *peer)
      * thread of the transport, and with it all peers. */
     for (int i = 0; i < MAX_HANDLES; i++) {
         struct handle *h = &g_handles[i];
-        struct qnot_hdr req = { .type = QNOT_CLOSE };
 
         pthread_mutex_lock(&g_hlock);
-        if (h->used && strcmp(h->peer, peer) == 0)
-            req.handle = h->id;
+        uint32_t id = h->id;
         pthread_mutex_unlock(&g_hlock);
-        if (!req.handle || !close_wanted(peer, req.handle))
-            continue;
-
-        struct job *j = job_new(peer, &req, sizeof req);
+        struct job *j = close_job(peer, id);
         if (j) {
             pthread_mutex_lock(&g_jlock);
             job_queue(j);
             pthread_mutex_unlock(&g_jlock);
-        } else if ((h = handle_get(peer, req.handle)) != NULL) {
-            handle_put(h, true);
         }
     }
 }

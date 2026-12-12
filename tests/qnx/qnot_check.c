@@ -11,6 +11,7 @@
  *   leak <dir> <n>       n polls that fire, time out or are closed
  *   echo <dir> <id>      answers "pingpong" with the same id, until stopped
  *   pingpong <dir> <id> <n>  n round trips; each waits in poll()
+ *   calls <path> <n>     n devctl() without data on a /dev/qnot-test
  *   wait <path> <s>      poll() on path, read it when ready, until s seconds
  *                        pass without input or the read fails
  *   snowball <id>        rolls a 1 MiB file over all nodes in /net and back,
@@ -30,6 +31,11 @@
  *   watch <path> <s>     opens a /dev/qnot-test and uses it for s seconds;
  *                        prints when the result changes. If it fails, also
  *                        opens it again
+ *   records <dir> <id> <s>   appends numbered records to a file for s seconds,
+ *                        whatever fails, and then looks for each of them
+ *   strain <dir> <path> <s>  many different calls on a directory and on a
+ *                        /dev/qnot-test for s seconds. They may fail for lack
+ *                        of memory, but not give wrong results
  *   names <n>            announces n nodes one after the other and checks that
  *                        each one appears in /net and disappears again
  *   udp <text>           sends an announcement to the group of qnot-tcp
@@ -463,10 +469,42 @@ static _Noreturn void cmd_echo(const char *dir, const char *id)
             (void)write(pong, &c, 1);
 }
 
+static int by_time(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* Reports the times of count out of n calls, in seconds. */
+static void report(double *t, int count, int n, const char *what)
+{
+    double sum = 0;
+
+    for (int i = 0; i < count; i++)
+        sum += t[i];
+    qsort(t, (size_t)count, sizeof *t, by_time);
+#define PART(p) (count ? t[(int)((count - 1) * (p))] * 1e3 : 0)
+    check(count == n, "%d of %d %s: mean %.3f ms, 50%% %.3f, 90%% %.3f, "
+          "99%% %.3f, 99.9%% %.3f, longest %.3f ms", count, n, what,
+          sum / (count ? count : 1) * 1e3, PART(.5), PART(.9), PART(.99),
+          PART(.999), PART(1));
+#undef PART
+}
+
+static double *times_new(int n)
+{
+    double *t = calloc((size_t)(n > 0 ? n : 1), sizeof *t);
+    if (!t) {
+        perror("qnot-check");
+        exit(2);
+    }
+    return t;
+}
+
 static int cmd_pingpong(const char *dir, const char *id, int n)
 {
     int ping, pong, i;
-    double start = now(), longest = 0;
+    double *times = times_new(n);
     char c;
 
     if (!open_pair(dir, id, &ping, &pong))
@@ -476,12 +514,27 @@ static int cmd_pingpong(const char *dir, const char *id, int n)
         if (write(ping, "x", 1) != 1 || poll_in(pong, 5000) != 1 ||
             read(pong, &c, 1) != 1)
             break;
-        t = now() - t;
-        if (t > longest)
-            longest = t;
+        times[i] = now() - t;
     }
-    check(i == n, "%d of %d round trips: mean %.3f ms, longest %.3f ms", i, n,
-          (now() - start) / (i ? i : 1) * 1e3, longest * 1e3);
+    report(times, i, n, "round trips");
+    return g_failed;
+}
+
+static int cmd_calls(const char *path, int n)
+{
+    double *times = times_new(n);
+    int fd = open(path, O_RDWR), i;
+
+    if (fd < 0)
+        return !check(false, "open %s", path);
+    for (i = 0; i < n; i++) {
+        int info = 0;
+        double t = now();
+        if (devctl(fd, DCMD_TEST_NONE, NULL, 0, &info) != EOK || info != 77)
+            break;
+        times[i] = now() - t;
+    }
+    report(times, i, n, "devctl() calls");
     return g_failed;
 }
 
@@ -736,6 +789,213 @@ static int cmd_load(const char *path, int seconds)
     return g_failed;
 }
 
+/*
+ * A record is "<number>\n". A number is used once, so the file shows which
+ * writes were executed, how often, and in which order.
+ */
+#define RECORD   9
+#define RECORDS  2000000
+
+static int cmd_records(const char *dir, const char *id, int seconds)
+{
+    static bool confirmed[RECORDS];
+    static unsigned char found[RECORDS];
+    char path[PATH_MAX], name[64], text[RECORD + 1];
+    double end = now() + seconds;
+    int n = 0, failed = 0, other = 0, last_other = 0;
+    int lost = 0, twice = 0, late = 0, done = 0, bad = 0, last = -1;
+    int fd = -1;
+
+    snprintf(name, sizeof name, "records%s", id);
+    join(path, dir, name);
+    unlink(path);
+    while (now() < end && n < RECORDS) {
+        if (fd < 0 && (fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644)) < 0) {
+            usleep(10000);
+            continue;
+        }
+        snprintf(text, sizeof text, "%08d\n", n);
+        ssize_t rc = write(fd, text, RECORD);
+        confirmed[n++] = rc == RECORD;
+        if (rc != RECORD) {
+            failed++;
+            if (rc != -1 || errno != EHOSTDOWN) {
+                other++;
+                last_other = rc == -1 ? errno : 0;
+            }
+            close(fd);
+            fd = -1;
+        }
+    }
+    if (fd >= 0)
+        close(fd);
+    for (end = now() + 30; (fd = open(path, O_RDONLY)) < 0 && now() < end;)
+        usleep(100000);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "r");
+    if (!f)
+        return !check(false, "open %s", path);
+    while (fgets(text, sizeof text, f)) {
+        char *rest;
+        int i = (int)strtol(text, &rest, 10);
+        if (rest != text + RECORD - 1 || *rest != '\n' || i < 0 || i >= n) {
+            bad++;
+            continue;
+        }
+        twice += found[i] > 0;
+        found[i] = 1;
+        late += i < last;
+        last = i;
+    }
+    for (int i = 0; i < n; i++) {
+        lost += confirmed[i] && !found[i];
+        done += !confirmed[i] && found[i];
+    }
+    errno = last_other;
+    check(other == 0, "records %s: %d writes failed, %d of them not with "
+          "EHOSTDOWN", id, failed, other);
+    check(lost + twice + late + bad == 0, "records %s: %d written, %d confirmed "
+          "but missing, %d twice, %d late, %d damaged; of %d failed, %d are in "
+          "the file", id, n, lost, twice, late, bad, failed, done);
+    return g_failed;
+}
+
+/* What the calls of cmd_strain() returned. */
+static struct { unsigned good, failed, wrong, other; double longest; } g_strain;
+
+static bool strained(bool good, const char *what)
+{
+    int err = errno;
+
+    if (good) {
+        g_strain.good++;
+    } else if (err == 0) {              /* no error, but a wrong result */
+        if (g_strain.wrong++ < 10)
+            printf("wrong: %s\n", what);
+    } else {
+        g_strain.failed++;
+        /* ENOENT: the node is lost for a moment. */
+        if (err != ENOMEM && err != EHOSTDOWN && err != ENOENT &&
+            g_strain.other++ < 10)
+            printf("other error: %s: %s\n", what, strerror(err));
+    }
+    errno = 0;
+    return good;
+}
+
+#define STRAIN_FILES 40
+
+/* poll() reports a failure with POLLERR or POLLNVAL. */
+static int strain_poll(int fd, int ms)
+{
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int rc = poll(&p, 1, ms);
+
+    if (rc == 1 && !(p.revents & POLLIN)) {
+        errno = p.revents & (POLLERR | POLLNVAL | POLLHUP) ? ENOMEM : 0;
+        if (errno == 0)
+            printf("poll: revents %#x\n", (unsigned)p.revents);
+        return -1;
+    }
+    return rc;
+}
+
+static void strain_round(const char *dir, const char *device, unsigned round)
+{
+    char file[PATH_MAX], link[PATH_MAX], buf[3000], back[sizeof buf];
+    struct stat st;
+    int fd, n = 0;
+
+    join(file, dir, "f0");
+    join(link, dir, "link");
+    memset(buf, 'a' + (int)(round % 26), sizeof buf);
+    errno = 0;
+    if (strained((fd = open(file, O_RDWR)) >= 0, "open")) {
+        if (strained(pwrite(fd, buf, sizeof buf, 0) == sizeof buf, "pwrite"))
+            strained(pread(fd, back, sizeof back, 0) == sizeof back &&
+                     memcmp(buf, back, sizeof buf) == 0, "pread");
+        st.st_mode = 0;
+        strained(fstat(fd, &st) == 0 && S_ISREG(st.st_mode), "fstat");
+        strained(lseek(fd, 100, SEEK_SET) == 100, "lseek");
+        close(fd);
+    }
+    errno = 0;
+    memset(&st, 0, sizeof st);
+    strained(stat(dir, &st) == 0 && S_ISDIR(st.st_mode), "stat");
+    strained(readlink(link, back, sizeof back) == 6 &&
+             memcmp(back, "target", 6) == 0, "readlink");
+
+    DIR *d = opendir(dir);
+    if (strained(d != NULL, "opendir")) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL)
+            n += e->d_name[0] == 'f' && e->d_name[1] != 'i';
+        strained(n == STRAIN_FILES, "readdir");
+        closedir(d);
+    }
+    errno = 0;
+    if (strained((fd = open(dir, O_RDONLY)) >= 0, "open directory")) {
+        strained(lseek(fd, 5, SEEK_SET) == 5, "lseek directory");
+        strained(lseek(fd, 0, SEEK_CUR) >= 0, "lseek directory 2");
+        close(fd);
+    }
+    errno = 0;
+    if (strained((fd = open(device, O_RDWR)) >= 0, "open device")) {
+        static struct test_block b;
+        int info = 0, sum = 0;
+        for (int i = 0; i < TEST_BLOCK; i++)
+            sum += b.data[i] = (uint8_t)(i + (int)round);
+        b.seq = round;
+        errno = devctl(fd, (int)DCMD_QNOT_TEST, &b, sizeof b, &info);
+        strained(errno == 0 && info == sum && b.seq == round + 1, "devctl");
+        close(fd);
+    }
+    errno = 0;
+    if (strained((fd = open_fifo(dir, "fifo")) >= 0, "open FIFO")) {
+        int ready = strain_poll(fd, 20);
+        /* On a lost node everything is ready, and the read reports it. */
+        if (ready == 1 && read(fd, back, sizeof back) == -1 && errno == EAGAIN)
+            errno = 0;
+        if (strained(ready == 0, "poll empty") &&
+            strained(write(fd, "x", 1) == 1, "write FIFO")) {
+            strained(strain_poll(fd, 2000) == 1, "poll full");
+            strained(read(fd, back, sizeof back) == 1, "read FIFO");
+        }
+        close(fd);
+    }
+}
+
+static int cmd_strain(const char *top, const char *device, int seconds)
+{
+    char dir[PATH_MAX], path[PATH_MAX], name[16];
+    double end = now() + seconds;
+    unsigned round;
+
+    join(dir, top, "strain");
+    (void)mkdir(dir, 0755);
+    for (int i = 0; i < STRAIN_FILES; i++) {
+        snprintf(name, sizeof name, "f%d", i);
+        int fd = open(join(path, dir, name), O_WRONLY | O_CREAT, 0644);
+        if (fd < 0)
+            return !check(false, "create %s", path);
+        close(fd);
+    }
+    (void)symlink("target", join(path, dir, "link"));
+    printf("straining\n");
+    for (round = 0; now() < end; round++) {
+        double t = now();
+        strain_round(dir, device, round);
+        t = now() - t;
+        if (t > g_strain.longest)
+            g_strain.longest = t;
+    }
+    errno = 0;
+    check(g_strain.good > 0 && g_strain.wrong == 0 && g_strain.other == 0,
+          "strain: %u rounds, %u calls good, %u failed, %u with another error, "
+          "%u wrong, longest round %.1f s", round, g_strain.good,
+          g_strain.failed, g_strain.other, g_strain.wrong, g_strain.longest);
+    return g_failed;
+}
+
 static int use(int fd)
 {
     int info = 0, rc = devctl(fd, DCMD_TEST_NONE, NULL, 0, &info);
@@ -975,6 +1235,12 @@ int main(int argc, char **argv)
         cmd_echo(argv[2], argv[3]);
     if (strcmp(cmd, "pingpong") == 0 && argc == 5)
         return cmd_pingpong(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "calls") == 0 && argc == 4)
+        return cmd_calls(argv[2], atoi(argv[3]));
+    if (strcmp(cmd, "records") == 0 && argc == 5)
+        return cmd_records(argv[2], argv[3], atoi(argv[4]));
+    if (strcmp(cmd, "strain") == 0 && argc == 5)
+        return cmd_strain(argv[2], argv[3], atoi(argv[4]));
     if (strcmp(cmd, "wait") == 0 && argc == 4)
         return cmd_wait(argv[2], atoi(argv[3]));
     if (strcmp(cmd, "snowball") == 0 && argc == 3)
@@ -1005,6 +1271,9 @@ int main(int argc, char **argv)
                     "       qnot-check leak <dir> <n>\n"
                     "       qnot-check echo <dir> <id>\n"
                     "       qnot-check pingpong <dir> <id> <n>\n"
+                    "       qnot-check calls <path> <n>\n"
+                    "       qnot-check records <dir> <id> <seconds>\n"
+                    "       qnot-check strain <dir> <path> <seconds>\n"
                     "       qnot-check wait <path> <seconds>\n"
                     "       qnot-check snowball <id>\n"
                     "       qnot-check interrupt <path> <n>\n"

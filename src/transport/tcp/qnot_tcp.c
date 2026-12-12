@@ -54,11 +54,9 @@
 #define MAX_PEERS     64
 #define MAX_CONNS     (2 * MAX_PEERS)
 #define INSTANCE_MAX  16
-#define SEND_TIMEOUT  10               /* seconds, a peer that takes no data */
 #define MSG_MAX       128              /* announcement datagram */
 #define CONNECT_MS    1000
-#define FRAME_MS      10000            /* for a whole frame to arrive */
-#define RECV_TIMEOUT  2                /* seconds, one recv(); see read_full() */
+#define FRAME_MS      10000            /* to send or to receive a whole frame */
 
 #define FRAME_HELLO   1
 #define FRAME_DATA    2
@@ -97,6 +95,7 @@ struct peer {
     pthread_mutex_t send_lock;
     int             out_fd;           /* -1 when not connected */
     uint32_t        out_session;      /* the session out_fd belongs to */
+    uint64_t        out_until;        /* see expire_frames() */
 };
 
 /*
@@ -111,6 +110,7 @@ struct conn {
     struct peer *peer;                /* NULL until its HELLO */
     bool         dead;                /* from a session that is over */
     bool         busy;                /* in host.message() */
+    uint64_t     until;               /* see expire_frames() */
     unsigned char *buf;               /* of the thread; grows up to QNOT_MSG_MAX */
     size_t       size;
 };
@@ -421,6 +421,29 @@ static void expire_peers(struct tcp_ctx *c, uint64_t now)
     }
 }
 
+/*
+ * End the connections on which a frame takes too long: shutdown() wakes the
+ * thread that sends or receives it. SO_SNDTIMEO and SO_RCVTIMEO would do the
+ * same, but with them io-sock of QNX 8.0 can deadlock: two threads that start
+ * to wait with a timeout, each on another CPU than the last time, block each
+ * other in callout_cpu_switch(), and the node has no network any more.
+ */
+static void expire_frames(struct tcp_ctx *c, uint64_t now)
+{
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < MAX_PEERS; i++) {
+        struct peer *p = &c->peers[i];
+        if (p->out_until && now > p->out_until && p->out_fd >= 0)
+            shutdown(p->out_fd, SHUT_RDWR);
+    }
+    for (int i = 0; i < MAX_CONNS; i++) {
+        struct conn *k = &c->conns[i];
+        if (k->used && k->until && now > k->until)
+            shutdown(k->fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&c->lock);
+}
+
 static void *discovery_thread(void *arg)
 {
     struct tcp_ctx *c = arg;
@@ -450,6 +473,7 @@ static void *discovery_thread(void *arg)
                 handle_datagram(c, buf, (size_t)len, &from);
         }
         expire_peers(c, now_ms());
+        expire_frames(c, now_ms());
     }
     return NULL;
 }
@@ -501,22 +525,16 @@ static int write_frame(int fd, uint16_t type, const struct iovec *parts,
     return 0;
 }
 
-/*
- * Read exactly len bytes before the deadline. 0 on success, else an errno
- * value (EPIPE on EOF). SO_RCVTIMEO bounds one recv() only: a sender that
- * trickles bytes would pass it, so the time is checked after each.
- */
-static int read_full(int fd, void *buf, size_t len, uint64_t deadline)
+/* Returns 0 or an errno value (EPIPE on EOF). */
+static int read_full(int fd, void *buf, size_t len)
 {
     unsigned char *p = buf;
     while (len > 0) {
-        if (now_ms() >= deadline)
-            return ETIMEDOUT;
         ssize_t n = recv(fd, p, len, 0);
         if (n == 0)
             return EPIPE;
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            if (errno == EINTR)
                 continue;
             return errno;
         }
@@ -568,8 +586,6 @@ static int connect_peer(struct in_addr addr, uint16_t port)
     }
     fcntl(fd, F_SETFL, fl);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    struct timeval tv = { .tv_sec = SEND_TIMEOUT };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     return fd;
 }
 
@@ -577,12 +593,15 @@ static int connect_peer(struct in_addr addr, uint16_t port)
 /* Incoming connections                                                */
 /* ------------------------------------------------------------------ */
 
-static bool conn_dead(struct conn *k)
+/* Set the time until which a frame must be here, or 0. Returns false if the
+ * session is over. */
+static bool conn_until(struct conn *k, uint64_t until)
 {
     pthread_mutex_lock(&k->ctx->lock);
+    k->until = until;
     bool dead = k->dead;
     pthread_mutex_unlock(&k->ctx->lock);
-    return dead;
+    return !dead;
 }
 
 /* Pass a message on, unless the session is over. */
@@ -611,20 +630,19 @@ static bool conn_deliver(struct conn *k, size_t len)
 /* Read and handle one frame. Returns false if the connection is to be closed.
  * A frame that has started must arrive in full within FRAME_MS, and so must
  * the HELLO after the connection was accepted. */
-static bool conn_read(struct conn *k, uint64_t accepted)
+static bool conn_read(struct conn *k)
 {
     struct tcp_ctx *c = k->ctx;
-    struct pollfd pfd = { .fd = k->fd, .events = POLLIN };
     unsigned char hdr[8];
     uint32_t len;
     uint16_t type;
 
-    if (k->peer)                        /* wait for the next frame */
-        while (poll(&pfd, 1, -1) < 0)
-            if (errno != EINTR)
-                return false;
-    uint64_t deadline = (k->peer ? now_ms() : accepted) + FRAME_MS;
-    if (conn_dead(k) || read_full(k->fd, hdr, sizeof hdr, deadline) != 0)
+    ssize_t n;
+    do                                  /* wait for the next frame */
+        n = recv(k->fd, hdr, sizeof hdr, 0);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0 || (k->peer && !conn_until(k, now_ms() + FRAME_MS)) ||
+        read_full(k->fd, hdr + n, sizeof hdr - (size_t)n) != 0)
         return false;
     memcpy(&len, hdr, 4);
     memcpy(&type, hdr + 4, 2);
@@ -640,7 +658,7 @@ static bool conn_read(struct conn *k, uint64_t accepted)
         k->buf = buf;
         k->size = len;
     }
-    if (read_full(k->fd, k->buf, len, deadline) != 0)
+    if (read_full(k->fd, k->buf, len) != 0 || !conn_until(k, 0))
         return false;
     if (type == FRAME_DATA)
         return conn_deliver(k, len);
@@ -659,9 +677,8 @@ static void *conn_thread(void *arg)
 {
     struct conn *k = arg;
     struct tcp_ctx *c = k->ctx;
-    uint64_t accepted = now_ms();
 
-    while (conn_read(k, accepted))
+    while (conn_read(k))
         ;
     pthread_mutex_lock(&c->lock);
     struct peer *p = k->dead || atomic_load(&c->stopping) ? NULL : k->peer;
@@ -705,8 +722,6 @@ static void accept_one(struct tcp_ctx *c)
     int fd = accept(c->listen_fd, NULL, NULL);
     if (fd < 0)
         return;
-    struct timeval tv = { .tv_sec = RECV_TIMEOUT };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     set_socket_flags(fd);
 
     pthread_mutex_lock(&c->lock);
@@ -715,7 +730,8 @@ static void accept_one(struct tcp_ctx *c)
             k = &c->conns[i];
     int rc = EMFILE;
     if (k) {
-        *k = (struct conn){ .ctx = c, .used = true, .fd = fd };
+        *k = (struct conn){ .ctx = c, .used = true, .fd = fd,
+                            .until = now_ms() + FRAME_MS };
         rc = pthread_create(&th, NULL, conn_thread, k);
         if (rc == 0) {
             pthread_detach(th);
@@ -1015,9 +1031,13 @@ static int tcp_send(void *ctx, const char *peer, const struct iovec *iov, int pa
     /* The session may have ended while this thread waited or connected. */
     pthread_mutex_lock(&c->lock);
     bool current = p->up && p->session == session;
+    p->out_until = now_ms() + FRAME_MS;
     pthread_mutex_unlock(&c->lock);
     if (rc == 0 && current)
         rc = write_frame(p->out_fd, FRAME_DATA, iov, parts, len);
+    pthread_mutex_lock(&c->lock);
+    p->out_until = 0;
+    pthread_mutex_unlock(&c->lock);
     if (rc || !current)
         set_out_fd(c, p, -1, 0);
     pthread_mutex_unlock(&p->send_lock);

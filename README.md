@@ -72,6 +72,14 @@ A node appears in `/net` within about one second. It disappears after three
 seconds without contact. Calls that wait for a lost node fail with `EHOSTDOWN`.
 Files that were open on that node stay invalid after it returns.
 
+`EHOSTDOWN` does not tell if the other node executed the call. The connection can
+break before the request arrives, or before the reply returns. This applies to
+every call that changes something, for example `write()`, `rename()` and
+`devctl()`. If the link returns quickly, the other node can also execute the call
+shortly after the program has seen the error. qnot never repeats a request, so no
+call is executed twice. A call that returned success was executed. A program that
+must know the result reads the state again when the node is back.
+
 A program sees the restart of a server on another node as it sees a restart on
 its own node. Calls on open files fail with `EBADF`, and the program must open the
 path again.
@@ -98,6 +106,14 @@ path again.
   and the server on the other node sees only `qnotd`. Locks of `flock()` work.
 - inotify does not work on remote files. `tail -f` from toybox needs inotify;
   `tail -F` works.
+- qnot copies the data of a `devctl()` as bytes. A pointer, a file descriptor, a
+  process id or a physical address in this data is only valid on the node of the
+  program, and the server on the other node cannot use it.
+- Process ids belong to one node. The entries of `/net/node2/proc` are processes
+  of node2, and `kill()` with such a number acts on a local process. Use `qnot-on`
+  to run `kill` on the other node. `/net/node2/proc/self` is the `qnotd` of node2.
+- Each node has its own `ClockCycles()` and `CLOCK_MONOTONIC`. Values from two
+  nodes cannot be compared.
 - `ConnectAttach()` to a process on another node does not work. Message queues,
   semaphores and sockets on other nodes do not work either.
 - `chown()` by a user other than root fails with `EPERM`. The QNX6 file system
@@ -193,13 +209,29 @@ mkifs -r install tests/lab/buildfiles/x86_64.ifs.build install/x86_64.ifs
 tests/lab/lab.py --ifs install/x86_64.ifs --check install/x86_64/bin/qnot-check
 ```
 
-All tests take about 20 minutes. `lab.py --help` lists them. For aarch64le,
+All tests take about 30 minutes. `lab.py --help` lists them. For aarch64le,
 replace `x86_64` with `aarch64le` and add `--arch aarch64le`.
 
 The test `equal` runs the same calls on a local path and on a path of another
 node. It compares the return values, `errno`, the data and the attributes. It
 covers files, FIFOs, shared memory, a serial port, `/proc`, `/dev/null` and
 `/dev/qnot-test`.
+
+The test `latency` measures calls on another node. The table shows the times of
+5000 `devctl()` calls without data, in milliseconds, on x86_64 nodes in QEMU.
+Times on real hardware are different.
+
+| Case | 50 % | 99 % | 99.9 % | Longest |
+| --- | --- | --- | --- | --- |
+| Local call | 0.004 | 0.007 | 0.013 | 0.015 |
+| Remote call | 0.10 | 0.13 | 0.24 | 0.98 |
+| Node 1 also runs 8 busy programs | 0.72 | 0.82 | 1.6 | 1.7 |
+| Node 3 also moves bulk data | 0.16 | 0.77 | 0.84 | 3.2 |
+| Node 1 also moves bulk data | 0.54 | 14 | 20 | 23 |
+
+Bulk data are reads and writes of 1 MiB on node2. All messages from one node to
+another use one connection, so a short message waits behind a long one. Smaller
+reads and writes shorten this wait.
 
 The following command starts one node for manual use. Its argument 1 selects the
 name `node1` and the address 10.0.0.1. Start each node in its own terminal.

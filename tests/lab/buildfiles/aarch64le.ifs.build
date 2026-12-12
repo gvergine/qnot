@@ -206,6 +206,8 @@ openssl-3 tags=*
 [perms=0755] /usr/bin/qnot-on=qnot-on
 # test resource manager, not started: qnot-testrm &
 [perms=0755] /usr/sbin/qnot-testrm=qnot-testrm
+# makes allocations of a program fail, only with LD_PRELOAD
+/lib/dll/qnot-nomem.so=qnot-nomem.so
 # demo
 [perms=0755] /usr/sbin/snowball.sh=snowball.sh
 

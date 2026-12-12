@@ -660,6 +660,123 @@ def test_stop():
     check(nodes[1].nodes() == names([1, 2]), "node1 lists both nodes")
 
 
+def test_latency():
+    """Round trips between two nodes, without and with other traffic."""
+    nodes = boot([1, 2, 3])
+    for n in nodes.values():
+        n.sh("qnot-testrm & :")
+        n.sh("qnot-check echo /lab/t 1 & :")
+        # Else each long message overflows the network of the lab, and its
+        # retransmission timeouts are all that is measured.
+        out, rc = n.sh("sysctl " + " ".join(
+            f"net.inet.tcp.{name}=32768" for name in
+            ("sendspace", "recvspace", "sendbuf_max", "recvbuf_max")))
+        check(rc == 0, f"node{n.number}: small TCP windows"
+              + (f": {out}" if rc else ""))
+    time.sleep(1)
+    far = "/net/node2"
+    count = 5000 if options.arch == "x86_64" else 1000      # emulated: slower
+    # Reads and writes of 1 MiB, the longest message of qnot.
+    bulk = [f"dd if={far}/dev/zero of=/dev/null bs=1048576",
+            f"dd if=/dev/zero of={far}/dev/null bs=1048576"]
+    small = [f"qnot-check load {far}/dev/qnot-test 600"] * 8
+
+    def timeouts():
+        return sum(int(re.search(r"(\d+) retransmit timeout", n.sh(
+            "netstat -s -p tcp | grep 'retransmit timeout'")[0]).group(1))
+                   for n in nodes.values())
+
+    for label, where, limit, node, programs in (
+            ("local", "", 1, None, []),
+            ("remote", far, 1, None, []),
+            ("remote, bulk data of the same node", far, 2, 1, bulk),
+            ("remote, bulk data of another node", far, 2, 3, bulk),
+            ("remote, 8 busy programs of the same node", far, 2, 1, small)):
+        for program in programs:
+            nodes[node].sh(f"{program} > /dev/null 2>&1 & pids=\"$pids $!\"")
+        time.sleep(1)
+        for command in (f"calls {where}/dev/qnot-test {count}",
+                        f"pingpong {where}/lab/t 1 {count}"):
+            before = timeouts()
+            out, _ = nodes[1].sh(f"qnot-check {command}", 600)
+            lost = timeouts() - before
+            match = re.search(rf"({count} of {count} .*longest ([\d.]+) ms)", out)
+            check(match and float(match.group(2)) < limit * 1000,
+                  f"{label}: {match.group(1) if match else out}"
+                  + (f" ({lost} TCP timeouts)" if lost else ""))
+        if programs:
+            nodes[node].sh("kill $pids; wait $pids; pids=")
+
+
+def test_records():
+    """Writes while the link is cut: those that were confirmed are in the file,
+    none is executed twice or late."""
+    nodes = boot([1, 2])
+    start, seconds = len(nodes[1].text), 180
+    for i in range(8):
+        nodes[1].sh(f"qnot-check records /net/node2/lab/t {i} {seconds} & :")
+    end = time.time() + seconds - 10
+    cuts = 0
+    while time.time() < end:
+        time.sleep(random.uniform(1, 3))
+        nodes[2].link(False)
+        # Around the time after which a node is lost, and some longer ones.
+        time.sleep(random.choice((random.uniform(0.5, 2), random.uniform(2.5, 4),
+                                  random.uniform(5, 8))))
+        nodes[2].link(True)
+        cuts += 1
+    end = time.time() + 60
+    while time.time() < end:
+        found = re.findall(r"^(pass|FAIL): (records .*)$",
+                           nodes[1].text[start:], re.M)
+        if len(found) == 16:
+            break
+        time.sleep(1)
+    check(len(found) == 16, f"{cuts} cuts, {len(found)} of 16 results")
+    for result, what in found:
+        check(result == "pass", what)
+
+
+def test_nomem():
+    """Allocations of qnotd fail: on the node of the files, then on the node of
+    the programs."""
+    nodes = boot([1, 2])
+    nodes[2].sh("qnot-testrm & :")
+    for n in nodes.values():
+        n.sh(f"kill {n.qnotd()[0]}")
+        time.sleep(1)
+        n.sh("LD_PRELOAD=qnot-nomem.so qnotd -o if=vtnet0 & :")
+    time.sleep(4)
+    strain = "strain /net/node2/lab/t /net/node2/dev/qnot-test"
+    run_check(nodes[1], f"{strain} 5", "usual:")
+    before = {i: n.qnotd() for i, n in nodes.items()}
+    for i in (2, 1):
+        for rate in (1000, 100, 10):
+            start, begin = len(nodes[1].text), time.time()
+            nodes[1].sh(f"qnot-check {strain} 30 & :")
+            nodes[1].wait("^straining", 20, start)
+            nodes[i].sh(f"echo {rate} > /tmp/nomem")
+            match = nodes[1].wait(r"^(pass|FAIL): (strain: .*)$", 90, start)
+            nodes[i].sh("echo 0 > /tmp/nomem")
+            time.sleep(1)
+            count = next((line for t, line in reversed(nodes[i].log)
+                          if t > begin and "nomem:" in line), "nomem: nothing")
+            check(match and match.group(1) == "pass",
+                  f"node{i}, {count[count.index('nomem:') + 7:]}: " +
+                  (match.group(2) if match else "a call does not return"))
+            if match and match.group(1) != "pass":
+                print("\n".join(re.findall(r"^(?:wrong|other error): .*",
+                                           nodes[1].text[start:], re.M)))
+    time.sleep(5)
+    run_check(nodes[1], f"{strain} 5", "afterwards:")
+    run_check(nodes[1], "notify /net/node2/lab/t", "afterwards:")
+    for i, n in nodes.items():
+        after = n.qnotd()
+        check(after[0] == before[i][0] and after[2] <= before[i][2] + 1,
+              f"node{i}: the same qnotd, descriptors: {before[i][2]} before, "
+              f"{after[2]} after")
+
+
 def test_join():
     """How fast a new node is seen. Five rounds in random order."""
     seen, sees = [], []

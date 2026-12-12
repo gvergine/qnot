@@ -968,18 +968,20 @@ static int on_opened(message_context_t *ctp, int code, unsigned flags, void *arg
         ctp->rcvid = p->rcvid;
         ctp->info = p->info;
         ctp->id = p->id;
-        int rc = resmgr_open_bind(ctp, &p->ocb->base, &g_io_funcs);
-        int err = rc == -1 ? errno : 0;
+        /* client_reply() may have had no memory for the data. */
+        int err = p->len && !p->data ? ENOMEM : 0;
+        if (!err && resmgr_open_bind(ctp, &p->ocb->base, &g_io_funcs) == -1)
+            err = errno;
         ctp->rcvid = rcvid;
         ctp->info = info;
         ctp->id = id;
 
         if (err) {
-            g_log(0, "bind: %s", strerror(err));
+            g_log(1, "open on %s: %s", p->peer, strerror(err));
             io_close_ocb(NULL, NULL, &p->ocb->base);
             MsgError(p->rcvid, err);
         } else {
-            MsgReply(p->rcvid, p->status, p->data, p->data ? p->len : 0);
+            MsgReply(p->rcvid, p->status, p->data, p->len);
         }
         p->ocb = NULL;                  /* belongs to the binding now */
         pending_free(p);
