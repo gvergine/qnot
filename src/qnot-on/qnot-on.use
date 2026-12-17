@@ -1,0 +1,29 @@
+%C - run a command on another node
+
+%C [-d directory] node command [argument...]
+%C -h | -V
+
+Options:
+ -d directory  Directory in which the command starts. It must exist on the
+               other node. Default: the path of the current directory.
+ -h            Print this text.
+ -V            Print the version.
+
+The command is searched on the other node, with the variable PATH. It gets the
+arguments, the environment, and the standard input, output and error of qnot-on.
+Its user is the one that the configuration file of the other node gives to the
+user of qnot-on. This file must contain "run". Signals that qnot-on receives
+(Ctrl-C, for example) go to the command. If qnot-on ends or its node is lost, the
+command gets SIGHUP.
+
+Exit status:
+ The exit status of the command, or 128 plus the number of the signal that
+ ended it. 126: the command cannot be executed. 127: it was not found.
+ 255: qnot-on failed, or the other node was lost.
+
+Both nodes need a running qnotd.
+
+Examples:
+ qnot-on node2 pidin
+ qnot-on node2 cat /etc/hosts | grep node1
+ qnot-on -d /tmp node2 sh

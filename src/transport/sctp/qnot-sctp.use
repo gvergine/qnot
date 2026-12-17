@@ -1,0 +1,20 @@
+%C - transport module of qnotd: UDP multicast for discovery, SCTP for messages
+
+qnotd -t sctp -o option[,option...]
+
+Options:
+ if=name[+name] Network interfaces, the preferred one first (default: the
+                first one with an IPv4 address, except loopback). With two,
+                the second one takes over when the first one fails.
+ group=address  Multicast group for announcements (default: 239.255.42.1).
+ port=n         UDP port for announcements (default: 7790).
+ tport=n        SCTP port for messages, equal on all nodes (default: 7791).
+ rto=n          Milliseconds after which a packet without an answer is sent
+                again, on the other interface if there is one (20 to 1000,
+                default: 100).
+ sndbuf=n       Bytes that are on the way to a node at most (default: 36864).
+                More can be faster on a network with a long delay, but then
+                urgent messages wait longer.
+
+Example:
+ qnotd -t sctp -o if=vtnet0+vtnet1

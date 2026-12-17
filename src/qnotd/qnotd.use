@@ -1,0 +1,44 @@
+%C - access the files, devices and programs of other nodes through /net
+
+%C [-c file] [-n name] [-t transport] [-o options] [-L dir] [-a ms] [-l ms]
+      [-p priority] [-P priority] [-S node,node,...] [-A path]
+      [-v | -q]
+%C -h | -V
+
+Options:
+ -c file       How nodes are protected, and what other nodes may do here
+               (default: /etc/qnot.conf). With a transport, the file needs
+               the lines "tls key <file>", "tls cert <file>" and
+               "tls ca <file>", or the line "insecure". Optional:
+               "tls crl <file>" (revoked certificates), "tls dates
+               ignore" (for nodes without a clock), "tls rekey <size>
+               <time>" (new keys, default 1G 1h).
+ -n name       Name of this node (default: hostname).
+ -t transport  Load <dir>/qnot-<transport>.so (default: tcp). "none" runs
+               without a transport.
+ -o options    Options of the transport, with commas between them. See
+               "use qnot-tcp.so".
+ -L dir        Directory of the transport modules (default: /lib/dll).
+ -a ms         Interval between announcements (default: 1000).
+ -l ms         Time without contact after which a node is lost
+               (default: 3000).
+ -p priority   Requests of other nodes run at the priority of their program,
+               but at most at this one (default: 63). Only root gets more
+               than 63.
+ -P priority   Priority of the threads for the network (default: 21).
+ -S list       Add fixed nodes to /net, for tests without a network.
+ -A path       The program that executes the requests of other nodes
+               (default: /usr/sbin/qnot-agent).
+ -v, -q        More, less output.
+ -h            Print this text.
+ -V            Print the version.
+
+qnotd must be started as root. It then changes to a user of its own. With a
+security policy it can start without root, see the manual. With the tls
+lines, nodes prove their names with certificates of the CA, and TLS 1.3
+encrypts all traffic. With "insecure", any computer of the network can claim
+to be a node.
+
+Examples:
+ qnotd -o if=vtnet0 &
+ ls /net

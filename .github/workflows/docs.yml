@@ -1,0 +1,31 @@
+# Builds the manual in docs/ and publishes it at https://gvergine.github.io/qnot/
+name: manual
+on:
+  push:
+    branches: [master]
+    paths: [docs/**, CMakeLists.txt, .github/workflows/docs.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  manual:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r docs/requirements.txt
+      - run: sphinx-build -W docs build/docs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/docs
+      - id: deploy
+        uses: actions/deploy-pages@v4

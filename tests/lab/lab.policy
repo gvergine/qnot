@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The rest of a policy, for the test "policy" of lab.py: programs without a type
+# keep their rights, and a server that the agent of examples/qnot.policy cannot
+# reach.
+type default;
+type secret_t;
+
+allow_attach default { /... mount+:/... };
+allow_link default /...;
+allow default secret_t:channel connect;
+
+allow_attach secret_t /dev/...;
+allow secret_t default:channel connect;
+allow secret_t self:ability { nonroot pathspace public_channel prot_exec map_fixed };
+
+# /net is for root, user 2001 and group 3000 only.
+mount_point 0:3000 { u::rwx u:2001:rx g::rx } /net;

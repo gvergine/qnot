@@ -1,0 +1,5 @@
+sphinx==9.2.0
+myst-parser==5.2.0
+sphinxcontrib-mermaid==2.1.1
+furo==2025.12.19
+sphinx-llms-txt==0.8.0

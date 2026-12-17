@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example of a QNX security policy for qnot. It is a part of the policy of a
+# system; compile it after the part that declares the type "default":
+#
+#   secpolcompile -o secpol.bin system.policy qnot.policy
+#
+# Start qnotd with its type, and without root:
+#
+#   on -T qnotd_t -u 65533:65533 qnotd ...
+#
+# The programs of this example are those of a user interface. They have the type
+# hmi_t on their own node. The lines for them in /etc/qnot.conf of the other nodes:
+#
+#   node panel
+#       allow rw /
+#       map type=hmi_t to 2001:2001 groups 3000 type agent_hmi_t
+
+type qnotd_t;                   # qnotd
+type qnot_fds_t;                # its agents for the standard input and output of
+                                # qnot-on; qnotd knows this name
+type hmi_t;                     # a program that uses /net
+type agent_hmi_t;               # what hmi_t of another node may do here
+
+# qnotd: /net, its channels, the transport module and the network.
+ability network/jailroot;
+allow_attach qnotd_t /net;
+allow qnotd_t { default self }:channel connect;
+allow qnotd_t self:ability {
+    nonroot
+    pathspace
+    public_channel
+    prot_exec
+    map_fixed
+    network/jailroot
+};
+
+# Its agents: each user, group and type of /etc/qnot.conf, and 65534 for
+# qnot_fds_t. qnotd cannot take other ones, even if somebody controls it.
+allow qnotd_t self:ability {
+    nonroot
+    spawn
+    spawn_setuid:2001,65534
+    spawn_setgid:2001,65534
+    setgid:3000
+    settypeid:agent_hmi_t,qnot_fds_t
+    signal:13
+};
+allow { agent_hmi_t qnot_fds_t } qnotd_t:channel connect;
+allow { agent_hmi_t qnot_fds_t } self:ability { nonroot prot_exec map_fixed };
+
+# The agent reaches servers of the type default. A server with another type needs
+# a line like this one. If qnotd itself may not connect to that server, it also
+# needs the ability gain_priv:channel_connect to start the agent.
+allow agent_hmi_t default:channel connect;
+
+# Programs reach /net only if they may connect to qnotd.
+allow { default hmi_t } qnotd_t:channel connect;
+allow hmi_t default:channel connect;
+allow hmi_t self:ability { nonroot spawn prot_exec map_fixed };

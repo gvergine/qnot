@@ -1,0 +1,4 @@
+/* Diagrams in their own size, not in a frame of fixed height. */
+.mermaid-container, .mermaid-container pre.mermaid, pre.mermaid { height: auto !important; text-align: center; background: none; border: 0; }
+pre.mermaid > svg { display: block; margin: 0 auto; height: auto !important; max-height: none !important; }
+td code.short { white-space: nowrap; }
